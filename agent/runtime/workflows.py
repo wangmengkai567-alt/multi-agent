@@ -167,7 +167,8 @@ async def finalize_answer(context, answer):
             allowed.update(cited_urls(observation["content"]))
     if context.input_text:
         allowed.update(cited_urls(context.input_text))
-    if {source_page(url) for url in cited_urls(answer)} - {source_page(url) for url in allowed}:
+    cited_pages = {source_page(url) for url in cited_urls(answer, skip_unverified_mentions=True)}
+    if cited_pages - {source_page(url) for url in allowed}:
         raise ValueError("最终答复包含实际输入和工具结果中不存在的来源 URL")
     # 分工失败、缺少必需来源或材料未读全时，保留有效结果并在正文中明确标注部分完成。
     notices = []

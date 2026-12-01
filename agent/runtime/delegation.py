@@ -211,7 +211,8 @@ class DelegationRunnable(Runnable):
         # 最终引用只能来自该子任务实际取得的工具结果，不能凭空生成来源链接。
         allowed = set(source_urls(evidence))
         allowed.update(url for row in sources for url in cited_urls(row["content"]))
-        if {source_page(url) for url in cited_urls(final.text)} - {source_page(url) for url in allowed}:
+        cited_pages = {source_page(url) for url in cited_urls(final.text, skip_unverified_mentions=True)}
+        if cited_pages - {source_page(url) for url in allowed}:
             raise ValueError("Expert cited a URL absent from its actual tool results")
         record["result"] = clean(final.text)
         call.result = record["result"]

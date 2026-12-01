@@ -53,10 +53,20 @@ def _trailing_url_end(candidate):
     return end
 
 
-def cited_urls(text):
+_URL_PATTERN = re.compile(r'https?://[^\s<>\[\]"\'\\（）“”‘’；，。]+')
+_UNVERIFIED_URL_NOTE = re.compile(r"[ \t]+未读取[，,][ \t]*未核验")
+
+
+def cited_urls(text, *, skip_unverified_mentions=False):
+    """Extract URLs, with an option to exclude explicitly unread and unverified mentions."""
     visible = re.sub(r"```.*?```|`[^`]*`", "", text, flags=re.DOTALL)
-    candidates = re.findall(r'https?://[^\s<>\[\]"\'\\（）“”‘’；，。]+', visible)
-    return {url[: _trailing_url_end(url)] for url in candidates}
+    urls = set()
+    for match in _URL_PATTERN.finditer(visible):
+        if skip_unverified_mentions and _UNVERIFIED_URL_NOTE.match(visible, match.end()):
+            continue
+        url = match.group()
+        urls.add(url[: _trailing_url_end(url)])
+    return urls
 
 
 def source_page(url):
