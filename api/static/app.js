@@ -1,6 +1,7 @@
 /* 页面按运行 ID 管理视图；答案、事件和状态以服务端持久记录为准。 */
 const sessions = Object.create(null);
 let activeSessionId = null;
+let tabMarkup = '';
 let submitting = false;
 let fileRequest = 0;
 let fileListRunId = null;
@@ -29,7 +30,7 @@ let newUploadThreadId = null;
 function renderUploads() {
   $('#uploadList').innerHTML = selectedUploads.map((file, index) => `<li>
     <span class="upload-name">${escapeHtml(file.name)} · ${(file.size / 1024).toFixed(1)} KiB</span>
-    <button class="btn btn-ghost" type="button" data-remove-upload="${index}"
+    <button class="btn btn-quiet" type="button" data-remove-upload="${index}"
       aria-label="移除 ${escapeHtml(file.name)}" ${submitting ? 'disabled' : ''}>移除</button></li>`).join('');
   $('#selectFilesBtn').disabled = submitting;
   $('#uploadInput').disabled = submitting;
@@ -90,6 +91,7 @@ function lockAuthentication(message = '请登录后继续。已提交的任务�
   $('#queryInput').value = ''; $('#inputText').value = ''; $('#sendBtn').disabled = true;
   $('#answer').textContent = ''; $('#logArea').textContent = '';
   $('#tabBar').textContent = ''; $('#runSummary').textContent = ''; $('#fileList').textContent = '';
+  tabMarkup = '';
   $('#skillChoices').textContent = '登录后加载技能目录';
   for (const id of Object.keys(skills)) delete skills[id];
   $('#threadSelect').innerHTML = '<option value="">新会话</option>'; notify(''); updateWSStatus();
@@ -213,7 +215,7 @@ async function loadSkillCatalog() {
           required.some(id => !ids.has(id))) throw new Error('服务端业务模式技能要求不符合约定');
     }
     choices.innerHTML = catalog.skills.map(item => `<label><input type="checkbox" name="skill_id"
-      value="${escapeHtml(item.id)}"> ${escapeHtml(item.label)} Skill</label>`).join('');
+      value="${escapeHtml(item.id)}"> ${escapeHtml(item.label)}</label>`).join('');
     for (const item of catalog.skills) skills[item.id] = item.label;
     skillCatalog = catalog;
     applyRequiredSkills();
@@ -235,6 +237,7 @@ function createSession(threadId, query, runId, select = true) {
   const session = {id:threadId, runId, query, logs:[], seen:new Set(), stream:null, ws:null,
     status:'unknown', statusSeq:0, coverage:'unknown', requiredWork:null, requiredWorkSeq:0, answer:null, error:null, recordingIncomplete:false};
   sessions[runId] = session;
+  renderThreadOptions();
   if (select) switchSession(runId);
   persist();
   return session;
@@ -330,7 +333,7 @@ async function syncSession(session) {
 }
 function switchSession(runId) {
   activeSessionId = runId;
-  renderTabs(); renderLog(sessions[runId]); persist(); refreshFiles(); updateWSStatus();
+  renderTabs(); renderLog(sessions[runId]); persist(); refreshFiles();
 }
 function closeSession(runId) {
   const session = sessions[runId];
@@ -338,19 +341,32 @@ function closeSession(runId) {
   if (session.stream) session.stream.close();
   delete sessions[runId];
   if (activeSessionId === runId) activeSessionId = Object.keys(sessions).at(-1) || null;
-  renderTabs(); renderLog(sessions[activeSessionId]); persist(); refreshFiles(); updateWSStatus();
+  renderThreadOptions();
+  renderTabs(); renderLog(sessions[activeSessionId]); persist(); refreshFiles();
   notify('已移除浏览器视图；运行与历史记录仍保存在服务端。');
 }
 function closeAllSessions() { Object.keys(sessions).forEach(closeSession); }
 function renderTabs() {
-  $('#tabBar').innerHTML = Object.values(sessions).map(s => {
+  const runs = Object.values(sessions);
+  const markup = runs.map(s => {
     const state = displayStatus(s);
-    return `<div class="tab${s.runId === activeSessionId ? ' active' : ''}">
-      <button class="btn btn-ghost" data-open="${escapeHtml(s.runId)}">
-        <span class="tab-status ${escapeHtml(state)}">${statusNames[state] || '状态待同步'}</span>
-        <span class="tab-query">${escapeHtml(s.query.slice(0,24))}</span></button>
-      <button class="btn btn-ghost" data-close="${escapeHtml(s.runId)}" aria-label="移除此任务视图">×</button></div>`;
+    const current = s.runId === activeSessionId;
+    return `<div class="tab${current ? ' active' : ''}">
+      <button class="btn btn-quiet tab-open" type="button" data-open="${escapeHtml(s.runId)}" aria-current="${current}" title="${escapeHtml(s.query)}">
+        <span class="task-dot state ${escapeHtml(state)}" aria-hidden="true"></span>
+        <span class="tab-query">${escapeHtml(s.query)}</span>
+        <span class="tab-status">${statusNames[state] || '状态待同步'}</span></button>
+      <button class="btn btn-quiet tab-close" type="button" data-close="${escapeHtml(s.runId)}" aria-label="移除此任务视图">×</button></div>`;
   }).join('');
+  if (tabMarkup !== markup) {
+    $('#tabBar').innerHTML = markup;
+    tabMarkup = markup;
+  }
+  $('#taskListEmpty').hidden = runs.length > 0;
+  $('#closeViewsBtn').disabled = runs.length === 0;
+  $('#newTaskBtn').setAttribute('aria-current', String(activeSessionId === null));
+}
+function renderThreadOptions() {
   const select = $('#threadSelect'), selected = select.value;
   const threads = [...new Map(Object.values(sessions).map(s => [s.id,s])).values()];
   select.innerHTML = '<option value="">新会话</option>' + threads.map((s,i) =>
@@ -400,29 +416,45 @@ function renderRequiredWork(session) {
 }
 function renderLog(session) {
   const answer = $('#answer');
+  $('#composeSection').hidden = Boolean(session);
+  $('#taskResult').hidden = !session;
+  updateWSStatus();
   if (!session) {
-    $('#runSummary').textContent = '选择任务可查看进度和结果'; answer.hidden = true; answer.textContent = '';
-    $('#logArea').innerHTML = '<div class="empty-state">输入问题并发送任务</div>'; return;
+    $('#runSummary').textContent = ''; answer.hidden = true; answer.textContent = '';
+    $('#answerPanel').hidden = true; $('#logArea').textContent = '';
+    return;
   }
   const state = displayStatus(session);
   const partialWork = !activeStates.has(session.status) && session.status !== 'completed' && session.logs.some(e => e.event === 'subagent_completed');
-  $('#runSummary').innerHTML = `<strong>${statusNames[state] || '状态待同步'}</strong>${partialWork ? ' · 已有部分助手结果，见执行记录' : ''}
-    <button class="btn btn-ghost" id="cancelBtn" ${activeStates.has(session.status) ? '' : 'disabled'}>取消本轮</button>
-    <button class="btn btn-ghost" id="syncBtn">重新读取记录</button>
-    ${session.completion ? `<p>执行：${escapeHtml(statusNames[session.status] || '状态待同步')} · 要求覆盖：${escapeHtml(session.coverage === 'complete' ? '完整' : session.coverage === 'partial' ? '部分完成' : '未确认')} · 文件交付：${escapeHtml(deliveryStatusNames[session.completion.delivery_status] || '未确认')}</p>` : ''}
+  $('#runSummary').innerHTML = `<div class="run-header">
+    <div class="run-title">
+      <span class="state ${escapeHtml(state)}"><span class="task-dot" aria-hidden="true"></span>${statusNames[state] || '状态待同步'}</span>
+      <h1>${escapeHtml(session.query)}</h1>
+    </div>
+    <div class="run-actions">
+      <button class="btn btn-outline" id="cancelBtn" type="button" ${activeStates.has(session.status) ? '' : 'disabled'}>取消本轮</button>
+      <button class="btn btn-quiet" id="syncBtn" type="button">重新读取记录</button>
+      <a class="btn btn-quiet jump-to-files" href="#runFiles">本轮文件</a>
+    </div>
+    </div>
+    ${session.completion ? `<dl class="run-metrics">
+      ${state !== session.status ? `<div><dt>执行</dt><dd>${escapeHtml(statusNames[session.status] || '状态待同步')}</dd></div>` : ''}
+      <div><dt>要求覆盖</dt><dd>${session.coverage === 'complete' ? '完整' : session.coverage === 'partial' ? '部分完成' : '未确认'}</dd></div>
+      <div><dt>文件交付</dt><dd>${escapeHtml(deliveryStatusNames[session.completion.delivery_status] || '未确认')}</dd></div>
+    </dl>` : ''}
     ${renderRequiredWork(session)}
-    ${session.error ? `<p>${escapeHtml(session.error)}</p>` : ''}
-    ${session.completion?.error ? `<p>${escapeHtml(typeof session.completion.error === 'string' ? session.completion.error : session.completion.error.message)}</p>` : ''}
-    ${session.syncError ? `<p>${escapeHtml(session.syncError)}</p>` : ''}
-    ${session.recordingIncomplete ? '<p>部分执行记录未保存，详情见最终事件。</p>' : ''}
+    ${partialWork ? '<p class="run-message">已有部分助手结果，可查看执行记录。</p>' : ''}
+    ${session.error ? `<p class="run-message">${escapeHtml(session.error)}</p>` : ''}
+    ${session.completion?.error ? `<p class="run-message">${escapeHtml(typeof session.completion.error === 'string' ? session.completion.error : session.completion.error.message)}</p>` : ''}
+    ${session.syncError ? `<p class="run-message">${escapeHtml(session.syncError)}</p>` : ''}
+    ${session.recordingIncomplete ? '<p class="run-message">部分执行记录未保存，详情见最终事件。</p>' : ''}
     <details><summary>运行详情</summary><pre>${escapeHtml(JSON.stringify({thread_id:session.id,run_id:session.runId,status:session.status},null,2))}</pre></details>`;
   answer.hidden = session.answer === null || session.answer === undefined;
+  $('#answerPanel').hidden = answer.hidden;
   renderAnswer(answer, session.answer ?? '');
   const area = $('#logArea');
-  const follow = area.scrollHeight - area.scrollTop - area.clientHeight < 80;
   const openDetails = new Set([...area.querySelectorAll('details[open]')].map(d => d.dataset.seq));
-  area.innerHTML = renderCallGroups(session, openDetails) || '<div class="empty-state">等待执行记录…</div>';
-  if (follow) area.scrollTop = area.scrollHeight;
+  area.innerHTML = renderCallGroups(session, openDetails) || '<p class="activity-empty">等待执行记录…</p>';
 }
 // 沿调用 ID、别名和父调用关系归组，让每次工具调用显示在实际所属的专家下面。
 function callGroups(session) {
@@ -547,10 +579,13 @@ async function sendTask() {
     const data = await request('/api/task', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)});
     clearUploads();
-    if (files.length) $('#uploadStatus').textContent = `已上传 ${files.length} 个文件并提交任务；文件保留在该会话中。`;
+    $('#uploadStatus').textContent = '';
     const session = createSession(data.thread_id, query, data.run_id);
-    session.status = 'queued'; input.value = ''; $('#inputText').value = ''; notify('任务已接收');
+    session.status = 'queued'; input.value = ''; $('#inputText').value = '';
+    notify(files.length ? `已上传 ${files.length} 个文件，后续任务可在该会话中使用。` : '');
+    renderTabs(); renderLog(session);
     await syncSession(session);
+    return activeSessionId === session.runId;
   } catch (error) {
     if (epoch !== authEpoch) return;
     if (selectedUploads.length) $('#uploadStatus').textContent = stage === 'upload'
@@ -561,6 +596,7 @@ async function sendTask() {
       const session = createSession(error.data.thread_id, '该会话正在执行的任务', error.data.run_id);
       notify('该会话忙碌，已显示正在执行的任务。请等待、取消，或选择新会话。');
       await syncSession(session);
+      return activeSessionId === session.runId;
     } else notify('提交失败：' + error.message);
   } finally { if (epoch === authEpoch) { submitting = false; renderUploads(); $('#sendBtn').disabled = !authenticated || skillCatalog === null; } }
 }
@@ -579,31 +615,34 @@ async function cancelRun() {
 function updateWSStatus() {
   const current = sessions[activeSessionId];
   const connected = current?.ws?.readyState === WebSocket.OPEN;
-  $('#wsDot').className = 'ws-dot' + (connected ? '' : ' off');
-  $('#wsStatus').textContent = !current ? '就绪' : activeStates.has(current.status) ?
-    (connected ? '实时进度已连接' : '连接中断，正在重连') : '查看已保存记录';
+  const running = current && activeStates.has(current.status);
+  $('#wsDot').className = 'ws-dot' + (running ? (connected ? ' online' : ' connecting') : '');
+  $('#wsStatus').textContent = !current ? '就绪' : running ?
+    (connected ? '实时进度已连接' : '正在连接实时进度') : '查看已保存记录';
 }
 // 文件请求递增编号：快速切换运行时，只允许最后发出的文件请求更新列表。
 async function refreshFiles() {
   const version = ++fileRequest, session = sessions[activeSessionId], list = $('#fileList');
+  $('#refreshFilesBtn').disabled = !session;
   if (!session) {
     fileListRunId = null;
-    list.innerHTML = '<div class="empty-state">选择任务后查看本轮文件</div>';
+    list.textContent = '';
     return;
   }
   if (!authenticated) return;
   if (fileListRunId !== session.runId) {
     fileListRunId = session.runId;
-    list.innerHTML = '<div class="empty-state">正在读取本轮文件…</div>';
+    list.innerHTML = '<p class="file-empty">正在读取本轮文件…</p>';
   }
   try {
     const data = await request('/api/runs/' + encodeURIComponent(session.runId) + '/files');
     if (version !== fileRequest) return;
     list.innerHTML = data.files.map(f => `<div class="file-item"><div class="file-info">
-      <div class="file-name">${escapeHtml(f.name)}</div><div class="file-meta">${f.size} B</div></div>
-      <a class="btn btn-primary" href="${escapeHtml(f.url)}" target="_blank" rel="noopener">下载</a></div>`).join('') || '<div class="empty-state">本轮暂无文件</div>';
+      <div class="file-name">${escapeHtml(f.name)}</div><div class="file-meta">${escapeHtml(f.size)} B</div></div>
+      <a class="btn btn-outline" href="${escapeHtml(f.url)}" target="_blank" rel="noopener" aria-label="下载 ${escapeHtml(f.name)}">下载</a></div>`).join('') || '<p class="file-empty">本轮暂无文件</p>';
   } catch (error) {
-    if (version === fileRequest) list.textContent = error.status === 404 ? '本轮暂无文件' : '文件读取失败：' + error.message;
+    if (version !== fileRequest) return;
+    list.innerHTML = `<p class="file-empty">${error.status === 404 ? '本轮暂无文件' : '文件读取失败：' + escapeHtml(error.message)}</p>`;
   }
 }
 // 本地仅恢复任务索引；每轮状态、答案和日志都重新向服务端读取。
@@ -615,17 +654,29 @@ async function restoreSessions() {
   for (const entry of Array.isArray(saved.runs) ? saved.runs : []) {
     if (validId(entry.threadId) && validId(entry.runId) && typeof entry.query === 'string') createSession(entry.threadId,entry.query,entry.runId,false);
   }
-  activeSessionId = sessions[saved.active] ? saved.active : Object.keys(sessions).at(-1) || null;
+  activeSessionId = saved.active === null || sessions[saved.active] ? saved.active : Object.keys(sessions).at(-1) || null;
   renderTabs(); renderLog(sessions[activeSessionId]);
   await Promise.all(Object.values(sessions).map(syncSession));
   if (!authenticated) return;
-  persist(); refreshFiles(); updateWSStatus();
+  persist(); refreshFiles();
 }
+function focusRunDetails() {
+  const details = $('#taskResult');
+  details.focus({preventScroll:true});
+  details.scrollIntoView({block:'start'});
+}
+$('#newTaskBtn').addEventListener('click', () => {
+  notify('');
+  switchSession(null);
+  $('#queryInput').focus();
+});
 $('#tabBar').addEventListener('click', e => {
   const open = e.target.closest('[data-open]'), close = e.target.closest('[data-close]');
-  if (open) switchSession(open.dataset.open);
+  if (open) { switchSession(open.dataset.open); focusRunDetails(); }
   if (close) closeSession(close.dataset.close);
 });
+$('#closeViewsBtn').addEventListener('click', closeAllSessions);
+$('#refreshFilesBtn').addEventListener('click', refreshFiles);
 $('#runSummary').addEventListener('click', e => {
   if (e.target.id === 'cancelBtn') cancelRun();
   if (e.target.id === 'syncBtn' && sessions[activeSessionId]) syncSession(sessions[activeSessionId]);
@@ -655,6 +706,15 @@ $('#uploadList').addEventListener('click', event => {
 });
 $('#threadSelect').addEventListener('change', () => { newUploadThreadId = null; });
 $('#retrySkillsBtn').addEventListener('click', () => loadSkillCatalog().catch(error => notify('技能选项更新失败：' + error.message)));
-$('#queryInput').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTask(); } });
+$('#composer').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (await sendTask()) focusRunDetails();
+});
+$('#queryInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!$('#sendBtn').disabled) $('#composer').requestSubmit();
+  }
+});
 initializeAuthentication().catch(error => { $('#authMessage').textContent = error.message; });
 
