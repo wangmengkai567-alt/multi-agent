@@ -63,4 +63,7 @@ docs/**/*.log
 docs/implementation/*.png
 docs/generated/
 docs/
-tests/
+tests/*
+!tests/*.py
+!tests/fixtures/
+!tests/frontend/

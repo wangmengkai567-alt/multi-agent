@@ -68,6 +68,16 @@ def run_step(name, command, directory, environment, timeout):
     return dict(name=name, command=command, exit_code=code, log=name + ".log")
 
 
+def run_frontend(node, directory, environment, timeout):
+    cases = sorted((ROOT / "tests" / "frontend").glob("*.test.cjs"))
+    if cases:
+        return run_step("frontend", [node, "--test", *map(str, cases)], directory, environment, timeout)
+
+    write_text(directory / "frontend.log", "No frontend tests found in tests/frontend (*.test.cjs).\n")
+    print("FINISH frontend exit=1 (no tests found)", flush=True)
+    return dict(name="frontend", command=None, exit_code=1, log="frontend.log")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -105,13 +115,22 @@ def main():
         ("dependencies", [args.uv, "pip", "check", "--python", sys.executable]),
         ("lint", [*python, "ruff", "check", "."]),
         ("format", [*python, "ruff", "format", "--check", "."]),
-        ("pytest", [*python, "pytest", "tests", "-q", "--tb=short", "--junitxml=" + str(directory / "pytest.xml")]),
         (
-            "frontend",
-            [args.node, "--test", *[str(path) for path in sorted((ROOT / "tests" / "frontend").glob("*.test.cjs"))]],
+            "pytest",
+            [
+                *python,
+                "pytest",
+                "tests",
+                "-q",
+                "--tb=short",
+                "-o",
+                "cache_dir=" + str(directory / "pytest-cache"),
+                "--junitxml=" + str(directory / "pytest.xml"),
+            ],
         ),
     ]
     results = [run_step(name, command, directory, environment, args.timeout_seconds) for name, command in steps]
+    results.append(run_frontend(args.node, directory, environment, args.timeout_seconds))
     cases = pytest_results(directory / "pytest.xml") if (directory / "pytest.xml").is_file() else []
     # A missing report or an empty collection can never become success.
     passed = (

@@ -3,6 +3,7 @@ const sessions = Object.create(null);
 let activeSessionId = null;
 let submitting = false;
 let fileRequest = 0;
+let fileListRunId = null;
 let authenticated = false;
 let csrfToken = null;
 // 登录代次用于识别过期异步响应，避免退出或重新登录后旧请求继续修改页面。
@@ -76,6 +77,7 @@ function persist() {
 }
 function lockAuthentication(message = '请登录后继续。已提交的任务仍会运行。') {
   authenticated = false; csrfToken = null; authEpoch++; fileRequest++;
+  fileListRunId = null;
   clearTimeout(authTimer); authTimer = null;
   for (const session of Object.values(sessions)) {
     session.stream?.close();
@@ -584,9 +586,17 @@ function updateWSStatus() {
 // 文件请求递增编号：快速切换运行时，只允许最后发出的文件请求更新列表。
 async function refreshFiles() {
   const version = ++fileRequest, session = sessions[activeSessionId], list = $('#fileList');
-  if (!session) { list.innerHTML = '<div class="empty-state">选择任务后查看本轮文件</div>'; return; }
+  if (!session) {
+    fileListRunId = null;
+    list.innerHTML = '<div class="empty-state">选择任务后查看本轮文件</div>';
+    return;
+  }
+  if (!authenticated) return;
+  if (fileListRunId !== session.runId) {
+    fileListRunId = session.runId;
+    list.innerHTML = '<div class="empty-state">正在读取本轮文件…</div>';
+  }
   try {
-    if (!authenticated) return;
     const data = await request('/api/runs/' + encodeURIComponent(session.runId) + '/files');
     if (version !== fileRequest) return;
     list.innerHTML = data.files.map(f => `<div class="file-item"><div class="file-info">
