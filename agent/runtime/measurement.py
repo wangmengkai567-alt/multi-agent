@@ -81,12 +81,11 @@ class RequestMeasurement:
         )
         with self.context.budget_lock:
             self.context.request_ledger[self.row["request_id"]] = self.row
-            persist(self.context)
         self.token = active_request.set(self)
         self.wait_started = monotonic()
 
     def set_deadline(self, seconds):
-        """Fix the owned request window before queueing; never refresh it on admission."""
+        """Persist the queued request with its fixed window before admission."""
         if self.deadline_clock is not None:
             raise RuntimeError("Model request deadline is already fixed")
         now = monotonic()
@@ -127,10 +126,10 @@ class RequestMeasurement:
             self.row["queue_wait_ms"] = round((monotonic() - self.wait_started) * 1000)
 
     def start(self):
+        # The HTTP hook records the send boundary before transport.
         self.started = monotonic()
         with self.context.budget_lock:
             self.row.update(status="running")
-            persist(self.context)
 
     def finish(self, message, error):
         from agent.runtime.events import make_event
