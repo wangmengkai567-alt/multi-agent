@@ -28,8 +28,12 @@ let selectedUploads = [];
 let newUploadThreadId = null;
 
 function renderUploads() {
-  $('#uploadList').innerHTML = selectedUploads.map((file, index) => `<li>
+  $('#uploadList').innerHTML = selectedUploads.map(({file, requireFullRead}, index) => `<li>
     <span class="upload-name">${escapeHtml(file.name)} · ${(file.size / 1024).toFixed(1)} KiB</span>
+    <label class="upload-full-read">
+      <input type="checkbox" data-full-read="${index}" aria-label="全文必读 ${escapeHtml(file.name)}"
+        ${requireFullRead ? 'checked' : ''} ${submitting ? 'disabled' : ''}>全文必读
+    </label>
     <button class="btn btn-quiet" type="button" data-remove-upload="${index}"
       aria-label="移除 ${escapeHtml(file.name)}" ${submitting ? 'disabled' : ''}>移除</button></li>`).join('');
   $('#selectFilesBtn').disabled = submitting;
@@ -554,14 +558,14 @@ async function sendTask() {
     if (skillIds.length > skillCatalog.max_selected || new Set(skillIds).size !== skillIds.length ||
         skillIds.some(id => !Object.hasOwn(skills, id))) throw new Error('技能选择不符合服务端目录');
     const mode = $('#modeSelect').value;
-    const files = [...selectedUploads];
+    const uploads = [...selectedUploads];
     const payload = {query, input_text:$('#inputText').value || null,
       network_policy:$('#forbidNetwork').checked ? 'forbidden' : 'allowed',
       skill_ids:skillIds, business_mode:mode, thread_id:$('#threadSelect').value || null,
-      required_uploads:files.map(file => file.name)};
-    if (files.length) {
+      required_uploads:uploads.filter(upload => upload.requireFullRead).map(({file}) => file.name)};
+    if (uploads.length) {
       stage = 'upload';
-      $('#uploadStatus').textContent = `正在上传 ${files.length} 个文件…`;
+      $('#uploadStatus').textContent = `正在上传 ${uploads.length} 个文件…`;
       if (!payload.thread_id) {
         if (!newUploadThreadId) {
           const thread = await request('/api/threads', {method:'POST'});
@@ -571,9 +575,9 @@ async function sendTask() {
       }
       const form = new FormData();
       form.append('thread_id', payload.thread_id);
-      for (const file of files) form.append('files', file, file.name);
+      for (const {file} of uploads) form.append('files', file, file.name);
       await request('/api/upload', {method:'POST', body:form});
-      $('#uploadStatus').textContent = `已上传 ${files.length} 个文件，正在提交任务…`;
+      $('#uploadStatus').textContent = `已上传 ${uploads.length} 个文件，正在提交任务…`;
       stage = 'submit';
     }
     const data = await request('/api/task', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -688,13 +692,18 @@ $('#uploadInput').addEventListener('change', event => {
   const files = Array.from(event.target.files);
   event.target.value = '';
   if (!files.length) return;
-  const combined = [...selectedUploads, ...files];
+  const combined = [...selectedUploads, ...files.map(file => ({file, requireFullRead:false}))];
   if (combined.length > 20) { $('#uploadStatus').textContent = '最多选择 20 个文件，请先移除部分文件。'; return; }
-  if (new Set(combined.map(file => file.name.toLowerCase())).size !== combined.length) {
+  if (new Set(combined.map(({file}) => file.name.toLowerCase())).size !== combined.length) {
     $('#uploadStatus').textContent = '文件名重复，请移除已有同名文件后重新选择。'; return;
   }
   selectedUploads = combined; newUploadThreadId = null;
   renderUploads(); $('#uploadStatus').textContent = `已选择 ${combined.length} 个文件，发送任务时上传。文件上传后保留在所选会话，同名文件会覆盖。`;
+});
+$('#uploadList').addEventListener('change', event => {
+  const checkbox = event.target;
+  if (submitting || !checkbox.matches('[data-full-read]')) return;
+  selectedUploads[Number(checkbox.dataset.fullRead)].requireFullRead = checkbox.checked;
 });
 $('#uploadList').addEventListener('click', event => {
   const button = event.target.closest('[data-remove-upload]');

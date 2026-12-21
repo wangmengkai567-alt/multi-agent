@@ -208,6 +208,7 @@ textarea::placeholder { color: var(--muted); }
 .upload-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
 .upload-list li { display: flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 4px 4px 8px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--shell); }
 .upload-name, .inline-feedback { overflow-wrap: anywhere; color: var(--secondary); font-size: 13px; }
+.upload-full-read { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 4px; color: var(--secondary); font-size: 13px; }
 .inline-feedback { margin-top: 12px; }
 .upload-list:empty, .inline-feedback:empty, .notice:empty { display: none; }
 .notice { margin-bottom: 16px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--shell); color: var(--secondary); overflow-wrap: anywhere; }

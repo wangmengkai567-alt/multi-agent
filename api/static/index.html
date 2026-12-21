@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f7f8fa">
   <title>MultiAgent Search · 任务工作台</title>
-  <link rel="stylesheet" href="/static/workspace.css?v=task-views">
+  <link rel="stylesheet" href="/static/workspace.css?v=upload-scope">
 </head>
 <body>
   <header class="app-header">
@@ -75,7 +75,7 @@
                 </button>
                 <details class="upload-help">
                   <summary>文件说明</summary>
-                  <p>支持 PDF、图片（PNG/JPEG/WebP/BMP/TIFF）、Word（.docx）、Excel 和 UTF-8 文本。每轮最多 20 个文件，提交任务时上传。文件保留在所选会话中，同名文件会覆盖。PDF 和图片支持 OCR、图片内容理解及表格结构识别。</p>
+                  <p>支持 PDF、图片（PNG/JPEG/WebP/BMP/TIFF）、Word（.docx）、Excel 和 UTF-8 文本。每轮最多 20 个文件，提交任务时上传。文件保留在所选会话中，同名文件会覆盖。PDF 和图片支持 OCR、图片内容理解及表格结构识别。只读指定页或单元格时，在任务要求中写明范围。需要完整读取的文件可勾选「全文必读」。</p>
                 </details>
                 <input id="uploadInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.docx,.xlsx,.xls,.txt,.text,.md,.csv,.json,.py,.yml,.yaml,.log,.html,.xml,.tsv,.toml,.rst,.sql,.js,.ts,.rs,.sh,.bat,.ps1">
               </div>
@@ -132,6 +132,6 @@
   <script src="/static/run-events.js?v=owner-session-v1"></script>
   <script src="/static/vendor/marked.umd.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
-  <script src="/static/app.js?v=task-views"></script>
+  <script src="/static/app.js?v=upload-scope"></script>
 </body>
 </html>
