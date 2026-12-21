@@ -45,7 +45,7 @@ def _document_read_complete(context, file, digest, artifact):
     if source.path != file.relative_to(context.work_dir.resolve()).as_posix() or source.sha256 != digest:
         raise ValueError("Document read does not match the current upload")
     coverage = data.coverage
-    if coverage.scope == "catalog":
+    if coverage.scope == "catalog" or coverage.full_missing:
         return False
     if not coverage.extents:
         return coverage.complete and not coverage.missing

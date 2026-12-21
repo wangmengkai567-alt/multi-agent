@@ -68,6 +68,7 @@ class Extraction:
     def __init__(self, file, selection):
         self.file, self.selection = file, selection
         self.sections, self.missing, self.catalog = [], [], []
+        self.full_missing = []
         self.chars = 0
         self.extents, self.read_ranges = {}, {}
 
@@ -88,7 +89,7 @@ class Extraction:
 
     def result(self, parser, limitations, *, selected=False):
         catalog_only = self.selection.mode == "catalog"
-        complete = not catalog_only and not selected and not self.missing
+        complete = not catalog_only and not selected and not self.missing and not self.full_missing
         # catalog 只代表查看目录，selection 只代表局部读取；同时记录实际区间供交付层累计。
         coverage = dict(
             complete=complete,
@@ -99,6 +100,8 @@ class Extraction:
             extents=self.extents,
             read_ranges=self.read_ranges,
         )
+        if self.full_missing:
+            coverage["full_missing"] = self.full_missing
         notice = json.dumps(dict(extraction=coverage), ensure_ascii=False)
         if len(notice) > MAX_TEXT_CHARS:
             raise ValueError("Document catalog exceeds the extraction limit")
@@ -112,14 +115,16 @@ def _value(value):
     return value
 
 
-def _sheet_extent(workbook, sheet):
-    """Inspect stored cell coordinates, never trust a producer's dimension hint."""
+def _xlsx_sheet_metadata(workbook, sheet):
+    """Read stored cell coordinates and drawing references from the worksheet XML."""
     from xml.etree.ElementTree import iterparse
 
     from openpyxl.utils.cell import coordinate_to_tuple
 
     rows, columns, row_index, col_index = 0, 0, 0, 0
+    has_drawing = False
     namespace = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    drawing_tags = {namespace + name for name in ("drawing", "legacyDrawing", "legacyDrawingHF")}
     with workbook._archive.open(sheet._worksheet_path) as stream:
         for event, element in iterparse(stream, events=("start", "end")):
             if event == "start" and element.tag == namespace + "row":
@@ -129,9 +134,11 @@ def _sheet_extent(workbook, sheet):
                 row, col = coordinate_to_tuple(element.attrib["r"]) if "r" in element.attrib else (row_index, col_index)
                 col_index = col
                 rows, columns = max(rows, row), max(columns, col)
+            elif event == "start" and element.tag in drawing_tags:
+                has_drawing = True
             if event == "end":
                 element.clear()
-    return rows, columns
+    return rows, columns, has_drawing
 
 
 def _spreadsheet(result, raw):
@@ -152,8 +159,9 @@ def _spreadsheet(result, raw):
             if select.sheet is not None and select.sheet not in names:
                 raise ValueError("Unknown worksheet name")
             count = 0
+            has_selected_drawing = False
             for index, sheet in enumerate(workbook.worksheets, 1):
-                rows, columns = _sheet_extent(workbook, sheet)
+                rows, columns, has_drawing = _xlsx_sheet_metadata(workbook, sheet)
                 key = f"sheet:{index}"
                 result.extents[key] = [1, rows, 1, columns]
                 result.catalog.append(
@@ -167,6 +175,7 @@ def _spreadsheet(result, raw):
                 )
                 if select.mode == "catalog" or select.sheet is not None and sheet.title != select.sheet:
                     continue
+                has_selected_drawing |= has_drawing
                 result.read_ranges[key] = (
                     [bounds[1], bounds[3], bounds[0], bounds[2]] if bounds else [1, rows, 1, columns]
                 )
@@ -205,13 +214,17 @@ def _spreadsheet(result, raw):
                             ),
                             json.dumps(cells, ensure_ascii=False),
                         )
+            parts = workbook._archive.namelist()
+            has_visuals = any(name.startswith(("xl/drawings/", "xl/charts/")) for name in parts)
+            has_external_links = any(name.startswith("xl/externalLinks/") for name in parts)
+            gap = "xlsx:drawings_charts_or_external_links_not_read"
+            reading_whole_workbook = select.mode == "content" and select.sheet is None
+            if has_selected_drawing or has_external_links or (has_visuals and reading_whole_workbook):
+                result.missing.append(gap)
+            elif has_visuals:
+                result.full_missing.append(gap)
         finally:
             workbook.close()
-        from zipfile import ZipFile
-
-        with ZipFile(io.BytesIO(raw)) as archive:
-            if any(name.startswith(("xl/drawings/", "xl/charts/", "xl/externalLinks/")) for name in archive.namelist()):
-                result.missing.append("xlsx:drawings_charts_or_external_links_not_read")
         parser = "openpyxl:" + version("openpyxl")
     else:
         import xlrd

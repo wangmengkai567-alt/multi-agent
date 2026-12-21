@@ -48,6 +48,7 @@ class DocumentCoverage(ArtifactModel):
     complete: bool
     scope: Literal["catalog", "selection", "supported_content"]
     missing: list[str]
+    full_missing: list[str] = Field(default_factory=list, description="Gaps that only affect whole-document coverage.")
     limitations: list[str]
     catalog: list[dict]
     extents: dict[str, list[int]]
@@ -284,9 +285,10 @@ def _document(content, artifact, call):
         if item.content.strip()
     ]
     rows.extend(_calculation_rows(data.calculations, [source]))
-    if data.coverage.complete and (data.coverage.scope != "supported_content" or data.coverage.missing):
+    coverage = data.coverage
+    if coverage.complete and (coverage.scope != "supported_content" or coverage.missing or coverage.full_missing):
         raise EvidenceError("Document extraction completeness contradicts its declared selection")
-    note = json.dumps(data.coverage.model_dump(), ensure_ascii=False)
+    note = json.dumps(coverage.model_dump(exclude_defaults=True), ensure_ascii=False)
     return rows, note
 
 

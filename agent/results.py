@@ -45,13 +45,22 @@ def _merge_document(documents, item, coverage):
     identity = _document_identity(item["artifact"]["document"])
     state = documents.setdefault(
         identity,
-        dict(extents=coverage["extents"], ranges={}, missing=set(), complete=False, full_read=False, item=item),
+        dict(
+            extents=coverage["extents"],
+            ranges={},
+            missing=set(),
+            full_missing=set(),
+            complete=False,
+            full_read=False,
+            item=item,
+        ),
     )
     if state["extents"] != coverage["extents"]:
         raise EvidenceError("Document coverage changed for the same input snapshot")
     state["complete"] |= coverage["complete"]
     state["full_read"] |= coverage["scope"] == "supported_content"
     state["missing"].update(coverage["missing"])
+    state["full_missing"].update(coverage.get("full_missing", ()))
     for target, bounds in coverage["read_ranges"].items():
         state["ranges"].setdefault(target, []).append(bounds)
 
@@ -59,7 +68,7 @@ def _merge_document(documents, item, coverage):
 def _document_covered(state):
     from agent.runtime.workflows import _range_covered
 
-    return (
+    return not state["full_missing"] and (
         state["complete"]
         or bool(state["ranges"])
         and all(_range_covered(extent, state["ranges"].get(target, [])) for target, extent in state["extents"].items())
@@ -133,8 +142,9 @@ def task_evidence(evidence, task_id):
         item = state["item"]
         requires_full = state["full_read"] or path in {"uploads/" + name for name in context.required_uploads}
         # 区分局部读取限制与未完成事项；缺口、要求完整读取或没有读取范围时需报告。
-        if state["missing"] or not covered and (requires_full or not state["ranges"]):
-            reason = path + "：" + "；".join(sorted(state["missing"]) or ["材料尚未完整读取"])
+        missing = state["missing"] | state["full_missing"] if requires_full else state["missing"]
+        if missing or not covered and (requires_full or not state["ranges"]):
+            reason = path + "：" + "；".join(sorted(missing) or ["材料尚未完整读取"])
             unfinished.append(
                 dict(
                     call_id=item["call_id"],
