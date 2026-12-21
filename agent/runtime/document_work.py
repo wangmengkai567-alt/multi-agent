@@ -155,13 +155,17 @@ def execution_unit(context, item, spec=None, *, document_selection=None):
         names is None or {"internet_search", "read_web_page"} <= names
     ):
         tools, kind = 2, "search_and_page"
+    programmed_read = document and (document_selection is not None or context.pdf_verification is not None)
     seconds = context.policy.stages.expert_cost(context.policy.timeouts.shutdown_seconds, tools, nested)
+    if programmed_read:
+        seconds.update(thinking=0.0, result_review=0.0, handoff=0.0)
     return dict(
         kind=kind,
         tool_calls=tools,
-        thinking_model_calls=tools,
+        programmed_read=programmed_read,
+        thinking_model_calls=0 if programmed_read else tools,
         internal_model_calls=nested,
-        handoff_model_calls=1,
+        handoff_model_calls=0 if programmed_read else 1,
         seconds=seconds,
         documents=documents,
     )

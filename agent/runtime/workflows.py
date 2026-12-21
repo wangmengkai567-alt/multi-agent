@@ -10,7 +10,6 @@ from langgraph.types import Command
 from agent.runtime.context import get_run_context
 from agent.runtime.events import redact_text
 from agent.runtime.output import cited_urls, source_page
-from agent.runtime.required_work import confirm_required_work_delivery, review_required_work
 from utils.secure_paths import confined_path, resolve_run_path
 
 
@@ -119,13 +118,17 @@ def required_sources(context):
 async def finalize_answer(context, answer):
     from agent.runtime.completion import validate_delivery
     from agent.runtime.contracts import assert_contract
-    from agent.runtime.required_work import apply_final_verification
+    from agent.runtime.required_work import (
+        apply_final_verification,
+        confirm_required_work_delivery,
+        review_required_work,
+    )
 
     context.check_active()
     assert_contract(context)
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("Final answer must not be empty")
-    if context.final_verification_items:
+    if context.final_verification_items or context.pdf_verification is not None:
         answer = apply_final_verification(context, answer)
 
     from agent.results import current_unfinished_reasons, delegation_payload

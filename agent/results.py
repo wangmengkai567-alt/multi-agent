@@ -296,7 +296,15 @@ def delegation_context(context, row):
                 ):
                     raise EvidenceError("上游交接必须属于本轮已结束的依赖事项分工")
                 if task_id not in seen:
-                    dependencies.append(delegation_payload(source))
+                    payload = delegation_payload(source)
+                    payload["source_references"] = [
+                        dict(task_id=task_id, call_id=record["call_id"], source_key=value["key"])
+                        for record in source["evidence"]
+                        if record["executed"] and record["status"] == "completed"
+                        for value in record["sources"]
+                        if value in source["sources"]
+                    ]
+                    dependencies.append(payload)
                     seen.add(task_id)
         return dict(
             current_work=deepcopy(item),

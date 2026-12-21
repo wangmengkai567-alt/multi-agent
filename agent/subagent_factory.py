@@ -1,5 +1,5 @@
 # 专家工厂：按注册表构建子助手图，再包装为由运行时管理生命周期的可调用对象。
-"""Build the three registered expert graphs with the same controlled tool boundary."""
+"""Build registered expert graphs with the same controlled tool boundary."""
 
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
@@ -43,6 +43,15 @@ def build_subagents(registry, models, *, hooks=None):
             raise ValueError("Configure the expert summary trigger below the model context limit")
         # 子助手对话和框架摘要都经过同一个预算模型，防止摘要调用漏计。
         model = budget_model(raw, "sub_model")
+        filesystem = (
+            []
+            if spec.execution.requires_dependencies
+            else [
+                bind_framework_tools(
+                    FilesystemMiddleware(backend=run_backend, system_prompt=READONLY_FILESYSTEM_PROMPT)
+                ),
+            ]
+        )
         graph = create_agent(
             model=model,
             tools=list(spec.tools),
@@ -51,11 +60,9 @@ def build_subagents(registry, models, *, hooks=None):
             + "\n完成指定分工后直接返回简明结论及实际来源；说明读取范围、工具失败和未知项。不要编造查询或来源。"
             "任务身份、执行状态、来源归属和工具限制由程序记录，不要自行填写或声称覆盖未知事项。",
             middleware=[
-                SkillReadMiddleware(),
+                *([SkillReadMiddleware()] if filesystem else []),
                 *([ProjectSkillsMiddleware(spec.allowed_skill_ids)] if spec.allowed_skill_ids else []),
-                bind_framework_tools(
-                    FilesystemMiddleware(backend=run_backend, system_prompt=READONLY_FILESYSTEM_PROMPT)
-                ),
+                *filesystem,
                 BudgetSummarizationMiddleware(model=model, backend=run_backend, **spec.summary.kwargs()),
                 PatchToolCallsMiddleware(),
                 CapabilityDisclosureMiddleware(),

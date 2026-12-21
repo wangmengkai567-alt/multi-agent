@@ -116,15 +116,16 @@ class ServiceScheduler:
                 self.gates[key] = Gate(limits)
             return self.gates[key]
 
-    # 每轮最多同时运行一个专家；不同轮次仍共享服务级子任务资源池。
+    # 只有自动计划能同时启动独立取证事项。
     def child_gate(self, context):
+        from agent.runtime.managed_work import PARALLEL_WIDTH
         from agent.runtime.policies import PoolLimits
 
         with self.lock:
             if context.run_id not in self.run_children:
                 self.run_children[context.run_id] = Gate(
                     PoolLimits(
-                        concurrency=1,
+                        concurrency=PARALLEL_WIDTH if context.managed_work else 1,
                         queue_capacity=context.policy.search.max_tasks_per_run,
                     )
                 )

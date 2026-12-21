@@ -48,6 +48,8 @@ def _build_agent(saver):
     from agent.runtime.contracts import TaskContractMiddleware
     from agent.runtime.evidence_protocol import adapter_for_tool, bind_framework_tools
     from agent.runtime.experts import ExpertRegistryMiddleware, SerialDelegationMiddleware
+    from agent.runtime.managed_work import ManagedWorkMiddleware
+    from agent.runtime.pdf_verification import PdfVerificationMiddleware
     from agent.runtime.required_work import update_required_work
     from agent.runtime.skills import ProjectSkillsMiddleware, SkillReadMiddleware
     from agent.subagent_factory import build_subagents, validate_model
@@ -59,6 +61,7 @@ def _build_agent(saver):
     profiles = {"MAIN"} | {spec.model_config.profile for spec in registry.specs.values()}
     models = {name: create_role_model(name) for name in sorted(profiles)}
     subagents = build_subagents(registry, models)
+    experts = {expert["name"]: expert["runnable"] for expert in subagents}
     main_model = models["MAIN"]
     validate_model(main_model, needs_tools=True)
     root_model = budget_model(main_model, "main_model")
@@ -81,6 +84,8 @@ def _build_agent(saver):
             PatchToolCallsMiddleware(),
             TaskContractMiddleware(),
             ProjectSkillsMiddleware(),
+            PdfVerificationMiddleware(experts["document"], experts["search"]),
+            ManagedWorkMiddleware(experts),
             CapabilityDisclosureMiddleware(registry.specs),
             HookToolMiddleware(allowed_targets=registry.specs, managed_delegation=True),
         ],

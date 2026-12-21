@@ -1,6 +1,6 @@
 # MultiAgent Search
 
-基于 Deep Agents、LangChain 和 LangGraph 的多智能体查询与分析项目，支持联网搜索、MySQL 只读查询、上传文档分析和报告生成。任务协调助手按需逐个委派数据库、上传材料和联网搜索助手，使用实际返回结果完成汇总；最终正文自动保存为 Markdown。
+基于 Deep Agents、LangChain 和 LangGraph 的多智能体查询与分析项目。数据库、上传材料和联网搜索助手负责取证，数据分析助手计算指标，证据核验助手复核结论。主助手按任务需要使用专家，最终正文自动保存为 Markdown。
 
 ## 环境要求
 
@@ -31,7 +31,7 @@ LLM_MAIN_BASE_URL=https://api.openai.com/v1
 LLM_MAIN_API_KEY=your-main-api-key
 LLM_MAIN_EXTRA_BODY=
 
-# Search, document and database agents
+# Search, document, database, analysis and review agents
 LLM_SUB_MODEL=your-sub-model
 LLM_SUB_BASE_URL=https://api.openai.com/v1
 LLM_SUB_API_KEY=your-sub-api-key
@@ -66,13 +66,21 @@ uv run --offline --no-project --python .venv\Scripts\python.exe python -B api\se
 
 主助手只需提供专家和完整任务说明。程序签发独立任务 ID，控制工具权限、预算、超时和取消，并记录真实来源；子助手直接返回结论和工具依据。搜索摘要、网页正文、文档位置与数据库实际查询分别保留。
 
-不再要求 `plan_research`、需求锚点、逐条事实 ID、额外审核模型或后台恢复流程。技能为可选说明，不能添加权限。数据库仍校验只读账号与表白名单，上传材料和每轮目录保持隔离；仅正文和 Markdown 交付，不提供文件格式转换。
+跨来源分析由主助手登记执行计划，运行时最多同时执行两个互不依赖的取证事项。有依赖的事项在前置结果和来源通过校验后执行。一项缺少依据时，运行时记录影响范围，报告说明已完成部分与缺口。简单查询可直接委派单个专家。技能为可选说明，权限由运行时控制。
 
 上传 PDF 和 PNG/JPEG/WebP/BMP/TIFF 后，文档助手会保留 PDF 原生文本，识别扫描文字、图片内容及表格行列、表头和合并单元格。超过两页先查目录，每次最多识别两页；多帧图片按帧分页。页图最长边为 2048 像素，细小文字、复杂表格或遮挡可能形成缺口；结果包含页码、区域位置及识别方式，模型识别不等于事实核验。每次识别计入子模型预算，并与渲染共用单次请求时限；目录查看不调用模型，失败会直接披露。
 
 最终正文由程序写入 `answer.md`，使用 UTF-8/CRLF；认证下载的文件字节与保存的正文一致。部分分工失败会明确标为部分完成；调查未取得有效结果时不会发布成功文件。`completion.status` 表示实际分工与交付状态，不是程序对全部自然语言结论的事实证明。
 
 自动验证禁止联网，使用隔离存储与可控外部响应。六类验收覆盖搜索委派、多分工、上传文档、只读数据库、失败取消和 Markdown 交付。真实服务验证另见[本轮修复记录](docs/implementation/39-basic-multi-agent-repair.md)。
+
+## 促销复盘示例
+
+配置可查询的订单表和联网搜索后，上传活动规则及历史数据 CSV、TSV 或 Excel。可在任务页输入：
+
+> 结合上传材料、订单数据和公开行业基准复盘这次促销。按活动条件计算前后订单总额与变化率，说明时间窗、口径和数据来源。核对行业基准是否可比，并单独说明现有证据能否支持促销造成增长。
+
+计算结果保留具体公式、实际输入、筛选条件、返回行数和命中行数。SELECT、CSV 和 TSV 以首行作为表头。Excel 使用明确表头和所选工作表范围内的已读值。核验意见引用本轮已取得的证据，正文可以追溯到实际 SQL、文件位置或网页。
 
 ## 离线验证
 

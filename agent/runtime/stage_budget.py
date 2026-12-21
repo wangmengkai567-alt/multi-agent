@@ -1,4 +1,4 @@
-"""One admission calculation and absolute deadlines for serial evidence stages."""
+"""One admission calculation and absolute deadlines for evidence stages."""
 
 import asyncio
 from concurrent.futures import Future
@@ -23,6 +23,7 @@ class Admission:
     coordination_window_seconds: float
     decided_at: float
     execution_unit: dict | None = None
+    handoff: tuple[str, tuple[str, ...]] | None = None
 
 
 def investigation_items(context):
@@ -34,17 +35,26 @@ def investigation_items(context):
     }
 
 
-def admit_stage(context, spec=None, *, document_selection=None, delegation_committed=False):
-    from agent.runtime.document_work import execution_unit
+def _stage_calls_available(context, unit, *pending_calls):
     from agent.runtime.policies import calls_available_for
-    from agent.runtime.required_work import active_work_item
+
+    calls = ("main_model", "main_model", "tool")
+    if unit is not None:
+        models = unit["thinking_model_calls"] + unit["internal_model_calls"] + unit["handoff_model_calls"]
+        calls = ("main_model", "main_model") + ("sub_model",) * models + ("tool",) * (unit["tool_calls"] + 2)
+    return calls_available_for(context, *pending_calls, *calls)
+
+
+def admit_stage(context, spec=None, *, document_selection=None, delegation_committed=False, work_item_id=None):
+    from agent.runtime.document_work import execution_unit
+    from agent.runtime.required_work import active_work_item, verification_handoff
 
     with context.budget_lock:
         decided_at = monotonic()
         limits = context.policy.stages
         remaining = context.collection_remaining()
         items = investigation_items(context)
-        item_id = active_work_item(context)
+        item_id = work_item_id if work_item_id is not None else active_work_item(context)
         item = items.get(item_id)
         handoff_items = (item,) if item is not None else items.values()
         awaiting_handoff = (
@@ -69,9 +79,9 @@ def admit_stage(context, spec=None, *, document_selection=None, delegation_commi
             )
         }
         planned = scheduled if scheduled else ({None: None} if not context.required_work else {})
+        handoff = verification_handoff(context) if awaiting_handoff else None
         if awaiting_handoff:
-            # Confirm returned work before reserving time for a dependent expert.
-            planned = {}
+            planned = {key: items[key] for key in handoff[1]} if handoff else {}
         units = {
             key: execution_unit(
                 context,
@@ -85,19 +95,41 @@ def admit_stage(context, spec=None, *, document_selection=None, delegation_commi
         needs_coordination = document_selection is None and not delegation_committed
         coordination_reserve = limits.coordination_seconds if needs_coordination else 0.0
         minimums = {
-            key: (coordination_reserve if key == item_id else limits.coordination_seconds)
-            + sum(unit["seconds"].values())
+            key: sum(unit["seconds"].values())
+            + (coordination_reserve if key == item_id else 0.0 if context.managed_work else limits.coordination_seconds)
             for key, unit in units.items()
         }
-        selected = item_id if item_id in minimums else next(iter(minimums), None)
-        minimum = minimums[selected] if minimums else limits.coordination_seconds
-        future = sum(value for key, value in minimums.items() if key != selected)
         usable = (
             remaining
             if remaining is not None
             else context.policy.timeouts.total_seconds - context.policy.timeouts.report_reserve_seconds
         )
-        expert_minimum = sum(units[selected]["seconds"].values()) if planned else 0.0
+        reserved_handoff = None
+        if handoff:
+            # The coordinator request and task tool are charged before expert admission.
+            candidates = tuple(
+                key
+                for key, seconds in minimums.items()
+                if seconds <= usable and _stage_calls_available(context, units[key], "main_model", "tool")
+            )
+            units = {key: units[key] for key in candidates}
+            minimums = {key: minimums[key] for key in candidates}
+            if candidates:
+                reserved_handoff = (handoff[0], candidates)
+        selected = item_id if item_id in minimums else next(iter(minimums), None)
+        if reserved_handoff:
+            selected = max(minimums, key=minimums.get)
+        minimum = minimums[selected] if minimums else limits.coordination_seconds
+        future = (
+            0.0
+            if reserved_handoff
+            else sum(
+                value
+                for key, value in minimums.items()
+                if key != selected and not (context.managed_work and items[key]["status"] == "in_progress")
+            )
+        )
+        expert_minimum = sum(units[selected]["seconds"].values()) if units else 0.0
         request_limit = context.policy.timeouts.request_seconds
         # Future minima guide allocation; they cannot veto an affordable current stage.
         # Share spare time between one coordination request and the later stages, while
@@ -116,11 +148,9 @@ def admit_stage(context, spec=None, *, document_selection=None, delegation_commi
                 ),
             )
         allocation = (
-            max(0.0, min(usable - coordination, max(expert_minimum, usable - coordination - future)))
-            if planned
-            else 0.0
+            max(0.0, min(usable - coordination, max(expert_minimum, usable - coordination - future))) if units else 0.0
         )
-        future_reserve = max(0.0, usable - coordination - allocation) if planned or awaiting_handoff else 0.0
+        future_reserve = max(0.0, usable - coordination - allocation) if units or awaiting_handoff else 0.0
         code, reason = "allowed", "当前协调、取证、交接及清理有预算；后续事项逐阶段重新准入"
         if context.stop_status:
             code, reason = (
@@ -138,27 +168,13 @@ def admit_stage(context, spec=None, *, document_selection=None, delegation_commi
             code, reason = "network_forbidden", "本轮禁止联网，外部核验保留未完成"
         elif items and not scheduled and all(value["permission_conflict"] for value in items.values()):
             code, reason = "network_forbidden", "剩余外部核验事项与本轮联网权限冲突"
-        elif planned and units[selected]["kind"] == "document_no_unread_range":
+        elif units and units[selected]["kind"] == "document_no_unread_range":
             code, reason = "document_gap", "材料没有可接续的未读页；已读证据和识别缺口保留，不重复失败操作"
         elif usable < minimum:
             code, reason = "time_budget", "剩余阶段预算不足以覆盖当前协调、专家取证、交接及清理"
         elif len(context.task_results) >= context.policy.search.max_tasks_per_run:
             code, reason = "task_limit", "本轮委派数量额度已耗尽"
-        elif not calls_available_for(
-            context,
-            *(
-                ("main_model", "main_model")
-                + ("sub_model",)
-                * (
-                    units[selected]["thinking_model_calls"]
-                    + units[selected]["internal_model_calls"]
-                    + units[selected]["handoff_model_calls"]
-                )
-                + ("tool",) * (units[selected]["tool_calls"] + 2)
-                if planned
-                else ("main_model", "main_model", "tool")
-            ),
-        ):
+        elif reserved_handoff is None and not _stage_calls_available(context, units.get(selected)):
             code, reason = "call_budget", "剩余调用额度不足以覆盖专家取证及最终答复"
         elif context.required_work and item is None:
             code, reason = "work_not_selected", "先确认前置事项并选择当前执行事项"
@@ -176,7 +192,8 @@ def admit_stage(context, spec=None, *, document_selection=None, delegation_commi
             future_reserve,
             coordination,
             decided_at,
-            units[selected] if planned else None,
+            units.get(selected),
+            reserved_handoff if code == "handoff_pending" else None,
         )
 
 
@@ -206,12 +223,12 @@ def record_decision(context, decision, entry, target=None):
 
 def begin_stage(context, task_id, decision):
     now = decision.decided_at
-    limits = context.policy.stages
+    handoff_deadline = now + decision.stage_seconds - context.policy.timeouts.shutdown_seconds
     stage = dict(
         item_id=decision.item_id,
         deadline=now + decision.stage_seconds,
-        handoff_deadline=now + decision.stage_seconds - context.policy.timeouts.shutdown_seconds,
-        tool_deadline=now + decision.stage_seconds - context.policy.timeouts.shutdown_seconds - limits.handoff_seconds,
+        handoff_deadline=handoff_deadline,
+        tool_deadline=handoff_deadline - decision.execution_unit["seconds"]["handoff"],
         future_reserve_seconds=decision.future_reserve_seconds,
         execution_unit=decision.execution_unit,
     )
@@ -561,9 +578,10 @@ def close_limited_work(context, decision, item_ids=None):
         )
 
 
-def coordination_window(context):
+def coordination_window(context, *, decision=None):
     """Reserve an actual next-stage window before starting a tool-enabled root request."""
-    decision = admit_stage(context)
+    if decision is None:
+        decision = admit_stage(context)
     record_decision(context, decision, "coordination")
     if decision.code in ("time_budget", "call_budget", "task_limit", "network_forbidden"):
         return 0.0

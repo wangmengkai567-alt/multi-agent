@@ -449,8 +449,7 @@ class HookToolMiddleware(AgentMiddleware):
         if request.tool_call["name"] == "task" and call.executed and not self.managed_delegation:
             self.hooks.emit("after_subagent", call)
 
-    @staticmethod
-    def _execute(request, call, handler):
+    def _execute(self, request, call, handler):
         context = get_run_context()
         if context:
             context.check_active()

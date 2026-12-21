@@ -48,28 +48,30 @@ def prepare_final_request(request):
         )
         if call.actor in expert_handoff_prompts:
             system = append_system(system, expert_handoff_prompts[call.actor])
+        if context.managed_work:
+            from agent.runtime.managed_work import RESULT_INSTRUCTION
+
+            system = append_system(system, RESULT_INSTRUCTION)
     else:
         context.start_report("主助手已进入结果整理回合")
         from agent.runtime.required_work import final_verification_items
 
-        payload["required_work"] = required_work_snapshot(context)
-        context.final_verification_items = final_verification_items(payload["required_work"])
+        payload["required_work"] = required_work_snapshot(context, include_source_notes=False)
+        context.final_verification_items = (
+            () if context.managed_work else final_verification_items(payload["required_work"])
+        )
         compact = bool(context.final_verification_items)
         # Rebuild handoffs from validated observations, including failed tasks with accepted evidence.
         payload["task_results"] = [
             delegation_payload(row, compact_document=compact) for row in context.task_results.values()
         ]
-        if compact:
-            document_items = set()
-            for task in payload["task_results"]:
-                item_id = task["work_item_id"]
-                if task["document_progress"] and item_id is not None:
-                    if item_id in document_items:
-                        del task["document_progress"]
-                    document_items.add(item_id)
-            for item in payload["required_work"]["items"]:
-                for source in item.get("available_sources", ()):
-                    del source["evidence_note"]  # The original evidence note accompanies the observation.
+        document_items = set()
+        for task in payload["task_results"]:
+            item_id = task["work_item_id"]
+            if task["document_progress"] and item_id is not None:
+                if item_id in document_items:
+                    del task["document_progress"]
+                document_items.add(item_id)
         review = review_required_work(context, delivery_pending=True)
         payload["completion_review"] = dict(
             unfinished=review["unfinished"],
@@ -80,12 +82,20 @@ def prepare_final_request(request):
     for name in ("tools", "functions", "function_call", "parallel_tool_calls"):
         settings.pop(name, None)
     settings["tool_choice"] = "none"
-    if not (call and call.task_id) and context.final_verification_items:
+    if call and call.task_id and context.managed_work:
+        settings["response_format"] = {"type": "json_object"}
+    elif not (call and call.task_id) and context.pdf_verification is not None:
+        from agent.runtime.pdf_verification import pdf_report_instruction
+
+        settings.pop("response_format", None)
+        payload["final_verification_items"] = context.final_verification_items
+        system = append_system(system, pdf_report_instruction(context))
+    elif not (call and call.task_id) and context.final_verification_items:
         settings["response_format"] = {"type": "json_object"}
         payload["final_verification_items"] = context.final_verification_items
         system = append_system(
             system,
-            "只返回一个 JSON 对象，answer 为完整报告正文，verification 为核验确认数组。"
+            "只返回一个 JSON 对象。answer 为完整报告正文。verification 为核验确认数组，无可确认事项时填写空数组。"
             "数组项包含 item_id 和 completion_basis；每条依据填写 condition_index、result 和 source_indexes。要求网页正文的条件只引用 retrieval=page 的来源。"
             "用该事项 available_sources 的 source_index 引用已核验来源。"
             "仅确认 final_verification_items 中有实际依据的事项。"

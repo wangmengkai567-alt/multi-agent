@@ -74,7 +74,8 @@ class DocumentArtifact(ArtifactModel):
 
 
 class CalculationArtifact(ArtifactModel):
-    inputs: list[DocumentInput] = Field(min_length=1)
+    inputs: list[DocumentInput]
+    source_references: list[dict[str, str]] = Field(min_length=1)
     calculations: list[CalculationSection] = Field(min_length=1)
 
 
@@ -298,6 +299,8 @@ def _calculation(content, artifact, call):
     data = CalculationArtifact.model_validate(artifact)
     inputs = [validate_input(value, get_run_context()) for value in data.inputs]
     rows = _calculation_rows(data.calculations, inputs)
+    for row in rows:
+        row["provenance"]["source_references"] = data.source_references
     return rows, "" if rows else "Calculation returned no usable textual result"
 
 
@@ -432,8 +435,10 @@ def validate_source(value, adapter):
             raise EvidenceError("Invalid normalized web source")
     elif source.url or source.retrieval != "local":
         raise EvidenceError("Source location contradicts its evidence kind")
-    if source.kind in ("document", "calculation") and not source.inputs:
-        raise EvidenceError("Document/calculation evidence must retain input provenance")
+    if source.kind == "document" and not source.inputs:
+        raise EvidenceError("Document evidence must retain input provenance")
+    if source.kind == "calculation" and not (source.inputs or source.provenance.get("source_references")):
+        raise EvidenceError("Calculation evidence must retain input provenance")
     if sha256(source.content.encode()).hexdigest() != source.digest:
         raise EvidenceError("Normalized source text changed")
     if source.key != source.origin_source_id:

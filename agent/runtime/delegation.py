@@ -1,5 +1,5 @@
 # 委派生命周期：为专家签发任务 ID，控制执行槽位，并核验真实工具来源和最终返回。
-"""One lifecycle owner for sequential, runtime-identified expert execution.
+"""One lifecycle owner for runtime-identified expert execution.
 
 Based on openai/codex multi_agents_v2/spawn.rs: model supplies the task,
 while the runtime owns identity, permission, execution state and returned results.
@@ -20,7 +20,7 @@ from agent.reflection import source_urls, tool_evidence
 from agent.results import clean, delegation_context, delegation_payload, sync_result, task_evidence
 from agent.runtime.checkpoints import write_json
 from agent.runtime.context import get_run_context
-from agent.runtime.document_work import next_pdf_batch
+from agent.runtime.document_work import next_document_step, next_pdf_batch
 from agent.runtime.errors import (
     CollectionEnded,
     EvidenceUnavailable,
@@ -31,7 +31,15 @@ from agent.runtime.errors import (
 from agent.runtime.events import EventPersistenceError, make_event
 from agent.runtime.evidence_protocol import EvidenceError
 from agent.runtime.experts import bind_registry
-from agent.runtime.hooks import HookCall, HookRejected, active_call, error_category, failure_details, pipeline
+from agent.runtime.hooks import (
+    HookCall,
+    HookRejected,
+    HookToolMiddleware,
+    active_call,
+    error_category,
+    failure_details,
+    pipeline,
+)
 from agent.runtime.output import cited_urls, source_page
 from agent.runtime.required_work import active_work_item, associate_work_task, required_work_snapshot
 from agent.runtime.skills import skill_scope
@@ -66,11 +74,12 @@ class DelegationRunnable(Runnable):
         if not messages or not isinstance(messages[-1], HumanMessage) or not messages[-1].text.strip():
             raise HookRejected("Expert execution requires a non-empty task description")
         parent = active_call.get()
+        work_item_id = inputs.get("work_item_id")
+        if context.managed_work:
+            item = context.required_work.get(work_item_id)
+            if item is None or item["status"] != "in_progress" or item["expert"] != self.spec.agent_id:
+                raise HookRejected("自动委派必须关联当前已激活且匹配的事项")
         description = messages[-1].text
-        if document_selection is not None:
-            description += "\n本分工仅续读已签发的页段。read_document 参数：" + json.dumps(
-                document_selection, ensure_ascii=False
-            )
         call = HookCall(
             self.spec.agent_id,
             str(uuid4()),
@@ -99,7 +108,13 @@ class DelegationRunnable(Runnable):
         )
         with context.budget_lock:
             context.check_active()
-            decision = admit_stage(context, self.spec, document_selection=document_selection, delegation_committed=True)
+            decision = admit_stage(
+                context,
+                self.spec,
+                document_selection=document_selection,
+                delegation_committed=True,
+                work_item_id=work_item_id,
+            )
             entry = "execution" if document_selection is None else "document_continuation"
             record_decision(context, decision, entry, self.spec.agent_id)
             if not decision.allowed:
@@ -107,7 +122,7 @@ class DelegationRunnable(Runnable):
                 if document_selection is not None:
                     return None
                 raise HookRejected(decision.reason)
-            item_id = active_work_item(context)
+            item_id = work_item_id if context.managed_work else active_work_item(context)
             if context.required_work and item_id is None:
                 raise HookRejected("请先将当前待执行事项设为 in_progress，再启动分工")
             if len(context.task_results) >= context.policy.search.max_tasks_per_run:
@@ -214,7 +229,17 @@ class DelegationRunnable(Runnable):
         cited_pages = {source_page(url) for url in cited_urls(final.text, skip_unverified_mentions=True)}
         if cited_pages - {source_page(url) for url in allowed}:
             raise ValueError("Expert cited a URL absent from its actual tool results")
-        record["result"] = clean(final.text)
+        text = final.text
+        if context.managed_work:
+            from agent.runtime.managed_work import ManagedExpertResult
+
+            basis = []
+            if row["stage_budget"]["execution_unit"]["handoff_model_calls"]:
+                result = ManagedExpertResult.model_validate_json(text)
+                text = result.result
+                basis = [entry.model_dump() for entry in result.completion_basis]
+            row["work_basis"] = clean(basis)
+        record["result"] = clean(text)
         call.result = record["result"]
         self._save(context, call, record, "completed")
 
@@ -297,7 +322,8 @@ class DelegationRunnable(Runnable):
         try:
             row = context.task_results[call.call_id]
             payload = dict(
-                delegation_payload(row, compact_document=len(stages) > 1), continuation=required_work_snapshot(context)
+                delegation_payload(row, compact_document=len(stages) > 1),
+                continuation=required_work_snapshot(context, include_source_notes=len(stages) == 1),
             )
             if len(stages) > 1:
                 prior = [
@@ -306,9 +332,6 @@ class DelegationRunnable(Runnable):
                 ]
                 for batch in prior:
                     del batch["document_progress"]
-                for item in payload["continuation"]["items"]:
-                    for source in item.get("available_sources", ()):
-                        del source["evidence_note"]  # Each observation already retains its note.
                 payload["same_work_results"] = prior
             return {"messages": [AIMessage(content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))]}
         finally:
@@ -353,8 +376,6 @@ class DelegationRunnable(Runnable):
             ensure_ascii=False,
         )
         messages = inputs["messages"]
-        if context.task_results[call.call_id]["stage_budget"].get("document_selection") is not None:
-            messages = [*messages[:-1], HumanMessage(content=call.args["description"])]
         # A fresh expert conversation must not inherit the parent's graph/summary state.
         return {
             "messages": [
@@ -364,6 +385,28 @@ class DelegationRunnable(Runnable):
                 *messages,
             ]
         }
+
+    async def _read_issued_pages(self, context, call, config):
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        tool = next(tool for tool in self.spec.tools if tool.name == "read_document")
+        hooks = HookToolMiddleware("document", hooks=self.hooks, managed_delegation=True)
+        stage = context.task_results[call.call_id]["stage_budget"]
+        for _ in range(stage["execution_unit"]["tool_calls"]):
+            step = next_document_step(context)
+            if step is None:
+                raise EvidenceUnavailable("没有可执行的 PDF 页段")
+            tool_call = dict(
+                name=tool.name,
+                id=str(uuid4()),
+                type="tool_call",
+                args=dict(filename=step["reference"], selection=step["next_selection"]),
+            )
+            request = ToolCallRequest(tool_call=tool_call, tool=tool, state={}, runtime=None)
+            response = await hooks.awrap_tool_call(request, lambda req: req.tool.ainvoke(req.tool_call, config))
+            if response.status == "error":
+                raise HookRejected(response.text)
+        return {"messages": [AIMessage(content="已记录实际读取的 PDF 页段及来源。")]}
 
     def invoke(self, input, config=None, **kwargs):
         stages = []
@@ -398,7 +441,10 @@ class DelegationRunnable(Runnable):
                     lease = context.scheduler.acquire(gate, context, "expert")
                     stack.callback(lease.release)
                 self._start(context, call, record)
-                result = self.executor.invoke(self._inputs(context, call, input), config, **kwargs)
+                if context.task_results[call.call_id]["stage_budget"]["execution_unit"]["programmed_read"]:
+                    result = asyncio.run(self._read_issued_pages(context, call, config))
+                else:
+                    result = self.executor.invoke(self._inputs(context, call, input), config, **kwargs)
                 if context.event_sink:
                     sync_result(
                         context.event_sink.flush(context.run_id),
@@ -462,7 +508,10 @@ class DelegationRunnable(Runnable):
                     lease = await context.scheduler.aacquire(gate, context, "expert")
                     stack.callback(lease.release)
                 self._start(context, call, record)
-                result = await self.executor.ainvoke(self._inputs(context, call, input), config, **kwargs)
+                if context.task_results[call.call_id]["stage_budget"]["execution_unit"]["programmed_read"]:
+                    result = await self._read_issued_pages(context, call, config)
+                else:
+                    result = await self.executor.ainvoke(self._inputs(context, call, input), config, **kwargs)
                 if context.event_sink:
                     await context.event_sink.flush(context.run_id)
                 return result

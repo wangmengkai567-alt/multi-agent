@@ -80,13 +80,14 @@ class WorkUpdate(WorkInput):
     status: Literal["pending", "in_progress", "completed", "unfinished"]
     goal: str | None = None
     user_requirement: str | None = None
+    expert: Literal["document", "db", "search", "analysis", "review"] | None = None
     dependencies: list[str] | None = None
     completion_conditions: list[CompletionCondition] | None = None
     progress: str = ""
     completion_basis: list[CompletionBasis] = Field(default_factory=list)
 
 
-DEFINITION_FIELDS = ("goal", "user_requirement", "dependencies", "completion_conditions")
+DEFINITION_FIELDS = ("goal", "user_requirement", "expert", "dependencies", "completion_conditions")
 
 
 def active_work_item(context):
@@ -145,6 +146,7 @@ def _owned_sources(context, item):
                         source_key=source["key"],
                         kind=source["kind"],
                         retrieval=source["retrieval"],
+                        url=source["url"],
                         locator=deepcopy(source["locator"]),
                         evidence_note=record["evidence_note"],
                     )
@@ -525,6 +527,7 @@ def apply_work_updates(context, updates, *, transition=None, final_verification=
                     item_id=key,
                     goal=update.goal,
                     user_requirement=update.user_requirement,
+                    expert=update.expert,
                     dependencies=update.dependencies or [],
                     completion_conditions=values["completion_conditions"],
                     task_ids=[],
@@ -598,7 +601,7 @@ def apply_work_updates(context, updates, *, transition=None, final_verification=
 
         for key in items:
             confirm(key)
-        if sum(item["status"] == "in_progress" for item in items.values()) > 1:
+        if not context.managed_work and sum(item["status"] == "in_progress" for item in items.values()) > 1:
             raise PolicyError("串行委派同一时刻只能有一个执行中的事项")
         if transition is not None:
             current, following = (items[key] for key in transition)
@@ -699,6 +702,10 @@ def final_verification_items(snapshot):
 
 
 def apply_final_verification(context, response):
+    if context.pdf_verification is not None:
+        from agent.runtime.pdf_verification import finalize_pdf_verification
+
+        return finalize_pdf_verification(context, response)
     report = VerificationReport.model_validate_json(response)
     if not report.answer.strip():
         raise PolicyError("最终报告正文为空")
@@ -751,14 +758,17 @@ def limit_required_work(context, item_ids, code, reason):
         _save(context, items)
 
 
-def required_work_snapshot(context):
+def required_work_snapshot(context, *, include_source_notes=True):
     with context.budget_lock:
         items = deepcopy(list(context.required_work.values()))
         for item in items:
             try:
-                item["available_sources"] = [
-                    dict(source, source_index=index) for index, source in enumerate(_owned_sources(context, item))
-                ]
+                sources = _owned_sources(context, item)
+                if not include_source_notes:
+                    # Tool observations already carry the note shared by their sources.
+                    for source in sources:
+                        del source["evidence_note"]
+                item["available_sources"] = [dict(source, source_index=index) for index, source in enumerate(sources)]
             except EvidenceError as error:
                 item["available_sources"] = []
                 item["evidence_error"] = str(error)
@@ -803,14 +813,30 @@ def update_required_work(updates: list[WorkUpdate]) -> str:
     新增时提供 goal、user_requirement、dependencies 和 completion_conditions；已有定义不可改写或删除。
     status 为 pending/in_progress/completed/unfinished；委派前将当前事项设为 in_progress。
     completed 是完成申请，每条条件按从 0 开始的 condition_index 提交 result 和实际来源引用。
+    自动执行复杂分析时，首次登记全部事项且 status 一律为 pending，生成结果的事项都指定 expert。
+    expert 可选 document、db、search、analysis、review。交付事项无需 expert。
+    分析和核验事项的 dependencies 应列出各自用到的所有取证和计算事项。自动计划由程序执行。
     来源的 task_id、call_id、source_key 只取事项快照 available_sources；不能把控制状态当事实证据。
     交付条件使用 delivery，须已有真实正文和一致的 answer.md 记录，不能提前声明完成。
     """
     context = get_run_context()
     if context is None:
         raise PolicyError("事项更新需要本轮运行上下文")
+    from agent.runtime.managed_work import prepare_managed_work
+    from agent.runtime.pdf_verification import prepare_pdf_verification
+
     try:
-        payload = apply_work_updates(context, updates)
+        with context.budget_lock:
+            if context.managed_work:
+                raise PolicyError("自动执行计划由运行时推进")
+            managed = prepare_managed_work(context, updates)
+            prepared = None if managed else prepare_pdf_verification(context, updates)
+            if prepared is not None:
+                updates, workflow = prepared
+            payload = apply_work_updates(context, updates)
+            context.managed_work = managed
+            if prepared is not None:
+                context.pdf_verification = workflow
     except PolicyError as error:
         payload = dict(error=str(error), **required_work_snapshot(context))
     return json.dumps(payload, ensure_ascii=False)

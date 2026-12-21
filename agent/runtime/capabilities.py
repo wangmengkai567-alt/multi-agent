@@ -18,12 +18,7 @@ from agent.runtime.finalization import final_answer_mode, prepare_final_request
 from agent.runtime.hooks import active_call
 from agent.runtime.output import cited_urls
 from agent.runtime.policies import PolicyError, calls_available, request_timeout, search_call_available
-from agent.runtime.required_work import (
-    VerificationHandoff,
-    active_work_item,
-    required_work_snapshot,
-    verification_handoff,
-)
+from agent.runtime.required_work import VerificationHandoff, active_work_item, required_work_snapshot
 from agent.runtime.stage_budget import (
     admit_stage,
     close_limited_work,
@@ -47,7 +42,12 @@ glob 用 path 指定目录、pattern 指定相对模式，例如 path='/skills/'
 
 
 def expert_available(context, spec):
-    return not (spec.execution.network_access and context.network_policy == "forbidden")
+    if spec.execution.network_access and context.network_policy == "forbidden":
+        return False
+    if spec.execution.requires_dependencies:
+        item = context.required_work.get(active_work_item(context))
+        return bool(item and item["dependencies"])
+    return True
 
 
 # 根据本轮联网权限、输入材料和可用专家判断工具是否可用；network 标识工具实际需要联网。
@@ -111,21 +111,27 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             category, "tool", category, *(("main_model",) if category == "sub_model" else ())
         )
         budget_handoff = False
+        handoff = None
         if call and call.task_id:
             budget_handoff = not tools_admitted(context, thinking=True)
             can_use_tools &= not budget_handoff
         elif not context.report_started:
-            if context.required_work and not investigation_items(context):
+            if context.pdf_verification is not None or context.managed_work:
+                context.start_report("已登记的执行计划已结束取证")
+                can_use_tools = False
+            elif context.required_work and not investigation_items(context):
                 context.start_report("必做取证事项已确认完成")
                 can_use_tools = False
-            elif coordination_window(context) <= 0:
+            else:
                 decision = admit_stage(context)
-                close_limited_work(context, decision)
-                context.start_report(decision.reason)
-                can_use_tools = False
+                if coordination_window(context, decision=decision) <= 0:
+                    close_limited_work(context, decision)
+                    context.start_report(decision.reason)
+                    can_use_tools = False
+                elif "search" in self.target_specs and can_use_tools:
+                    handoff = decision.handoff
         evidence = tool_evidence.get() or []
         document_states = []
-        issued = None
         if call and call.actor == "document" and context.task_contract is not None:
             from agent.runtime.document_work import document_progress
 
@@ -133,23 +139,17 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             item = context.required_work.get(row["work_item_id"])
             document_states = document_progress(context, item, task_id=call.task_id)
             stage = row["stage_budget"]
-            issued = stage.get("document_selection")
             first_required_pdf = (
                 item is not None
                 and len(context.task_contract.materials) == 1
                 and context.required_uploads
                 and any(condition["evidence_kind"] == "document" for condition in item["completion_conditions"])
             )
-            if (
-                issued is not None or first_required_pdf or budget_handoff and row["budget_handoff"]
-            ) and not context.report_started:
+            if (first_required_pdf or budget_handoff and row["budget_handoff"]) and not context.report_started:
                 latest = {record["call_id"]: record["status"] for record in evidence}
                 if all(status == "completed" for status in latest.values()) and any(
-                    (
-                        state["reference"] == issued["filename"]
-                        if issued
-                        else state["paginated"] and state["unread_ranges"]
-                    )
+                    state["paginated"]
+                    and state["unread_ranges"]
                     and any(source["task_id"] == call.task_id for source in state["sources"])
                     for state in document_states
                 ):
@@ -194,11 +194,6 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             materials = {material.reference for material in context.task_contract.materials}
             if materials and materials <= read | exhausted:
                 can_use_tools = False
-        handoff = (
-            verification_handoff(context)
-            if not (call and call.task_id) and "search" in self.target_specs and can_use_tools
-            else None
-        )
         page_sources = source_urls(evidence) or list(cited_urls(context.task_instruction))
         tools = []
         for tool in request.tools:
@@ -239,11 +234,7 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 ]
                 if name == "read_document":
                     exhausted = {state["reference"] for state in document_states if state["next_selection"] is None}
-                    references = [
-                        reference
-                        for reference in references
-                        if reference not in exhausted and (issued is None or reference == issued["filename"])
-                    ]
+                    references = [reference for reference in references if reference not in exhausted]
                 if not references:
                     continue
                 schema = deepcopy(convert_to_openai_tool(tool))
@@ -255,13 +246,15 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                     else schema
                 )
             if name == "task":
-                targets = {
-                    target: spec for target, spec in self.target_specs.items() if admit_stage(context, spec).allowed
-                }
-                for target, spec in self.target_specs.items():
-                    record_decision(context, admit_stage(context, spec), "disclosure", target)
+                targets = {}
                 if handoff:
-                    targets = {"search": self.target_specs["search"]}
+                    targets["search"] = self.target_specs["search"]
+                else:
+                    for target, spec in self.target_specs.items():
+                        decision = admit_stage(context, spec)
+                        record_decision(context, decision, "disclosure", target)
+                        if decision.allowed and expert_available(context, spec):
+                            targets[target] = spec
                 if not targets:
                     continue
                 schema = deepcopy(convert_to_openai_tool(tool))
@@ -283,11 +276,12 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 )
                 if handoff:
                     properties["handoff"] = convert_to_openai_tool(VerificationHandoff)["function"]["parameters"]
+                    properties["handoff"]["properties"]["next_item_id"]["enum"] = list(handoff[1])
                     function["parameters"]["required"].append("handoff")
                     function["description"] += (
                         f"\n用 handoff 逐项确认 {handoff[0]} 的完成条件，仅填写必要来源的 source_index，"
                         f"并用 next_item_id 选择 {'、'.join(handoff[1])} 中的一项。"
-                        "description 写待核验的具体结论。交接校验通过后直接委派。"
+                        "每条完成依据用一句话。description 只写待核验结论和用户要求的取证范围。交接通过后直接委派。"
                     )
                 tool = (
                     tool.model_copy(
@@ -321,7 +315,13 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             page_target = min(
                 sum(check["page_required"] for check in checks), limits.page_reads_per_task, limits.calls_per_run
             )
-            if checks and (not tools or len(checks) > 1) and searches >= search_target and page_reads >= page_target:
+            if (
+                not context.managed_work
+                and checks
+                and (not tools or len(checks) > 1)
+                and searches >= search_target
+                and page_reads >= page_target
+            ):
                 context.check_active()
                 return ModelResponse(
                     result=[AIMessage(content="本分工已取得实际联网依据。按已保存的检索与页面记录逐项核对结论。")]
@@ -338,20 +338,24 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 "\n运行时文档进度（目录不是正文证据；接续仅选择未读范围，识别缺口如实交接，不重复失败操作）："
                 + json.dumps(document_states, ensure_ascii=False)
             )
-        if not (call and call.task_id):
+        if tools and not (call and call.task_id):
             instruction += (
                 "\n本轮原始请求与必做事项快照（仅为任务状态，不是事实证据；不得由摘要删减）："
                 + json.dumps(
                     dict(
                         user_request=context.task_instruction,
                         network_policy=context.network_policy,
-                        required_work=required_work_snapshot(context),
+                        required_work=required_work_snapshot(context, include_source_notes=not handoff),
                     ),
                     ensure_ascii=False,
                 )
                 + "\n多阶段任务先登记全部必做事项，再逐项执行；最后再次对照原始请求检查遗漏。"
                 "只有运行时已确认的 completed 才表示该事项完成；保留其他事项及原因。"
             )
+        if tools and call and call.task_id and context.managed_work:
+            from agent.runtime.managed_work import RESULT_INSTRUCTION
+
+            instruction += "\n结束分工时：" + RESULT_INSTRUCTION
         if handoff:
             instruction += "当前有可接续的联网核验。用一次 task 的 handoff 确认证据并选择下一项，按来源序号引用，不重复抄写来源标识。"
         if not tools:
@@ -388,7 +392,10 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             model_settings=settings,
             system_message=append_system(request.system_message, instruction),
         )
-        return prepare_final_request(prepared) if not tools else prepared
+        if tools:
+            return prepared
+        with final_answer_mode(True):
+            return prepare_final_request(prepared)
 
     @staticmethod
     def validate_response(request, response):

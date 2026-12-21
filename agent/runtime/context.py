@@ -70,6 +70,8 @@ class RunContext:
     search_counts: dict = field(default_factory=dict, repr=False)
     task_results: dict = field(default_factory=dict, repr=False)
     required_work: dict = field(default_factory=dict, repr=False)
+    pdf_verification: tuple[str, str] | None = None
+    managed_work: bool = False
     budget_decisions: dict = field(default_factory=dict, repr=False)
     delegation_calls: dict[str, list[dict]] = field(default_factory=dict, repr=False)
     call_counts: dict[str, int] = field(

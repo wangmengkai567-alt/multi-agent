@@ -2,6 +2,7 @@
 
 from agent.prompts import expert_handoff_prompts
 from agent.subagent_registry import ExecutionConfig, SubagentSpec
+from tools.analysis_tools import calculate_metric, record_evidence_review
 from tools.db_tools import execute_sql_query, get_table_data, list_sql_tables
 from tools.tavily_tool import internet_search, read_web_page
 from tools.upload_file_read_tool import read_bound_material, read_document
@@ -51,5 +52,27 @@ def default_specs():
             (internet_search, read_web_page),
             allowed_skill_ids=("ecommerce-analysis", "research"),
             execution=ExecutionConfig(source_kind="search", network_access=True),
+        ),
+        SubagentSpec(
+            "analysis",
+            "数据分析助手",
+            "依据已确认的数据库或表格结果计算指标、对比和变化率。",
+            "从 dependency_results 获取可计算的来源及对应 source_references。"
+            "用 calculate_metric 计算，对齐单位、筛选范围、时间和统计口径。"
+            "给出公式、实际计算结果与数据缺口。若输入只有抽样或选区，按该范围解释。",
+            (calculate_metric,),
+            allowed_skill_ids=("data-analysis", "ecommerce-analysis"),
+            execution=ExecutionConfig(requires_dependencies=True),
+        ),
+        SubagentSpec(
+            "review",
+            "证据核验助手",
+            "用已取得的证据复核结论、来源冲突及指标口径。",
+            "使用 dependency_results 的已取得证据检查分工列出的结论，必要时从依赖结果中提取待核验结论。"
+            "逐条检查来源范围、统计期间、单位与适用条件。"
+            "通过 record_evidence_review 提交支持、反驳、口径不可比或证据不足和具体理由。"
+            "来源限本轮依赖，网页摘要仅用于其可见范围；没有因果证据时保留相关性与因果判断的边界。",
+            (record_evidence_review,),
+            execution=ExecutionConfig(requires_dependencies=True),
         ),
     ]

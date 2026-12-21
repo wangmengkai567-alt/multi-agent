@@ -41,9 +41,11 @@ class ModelConfig:
 class ExecutionConfig:
     source_kind: str = "other"
     network_access: bool = False
+    requires_dependencies: bool = False
 
     def __post_init__(self):
-        if self.source_kind not in ("db", "search", "other") or type(self.network_access) is not bool:
+        permissions = (self.network_access, self.requires_dependencies)
+        if self.source_kind not in ("db", "search", "other") or any(type(value) is not bool for value in permissions):
             raise ValueError("Invalid expert execution permissions")
 
 
