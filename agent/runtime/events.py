@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
+EVENT_BATCH_LIMIT = 32
 
 
 class EventPersistenceError(RuntimeError):
@@ -130,30 +131,39 @@ class EventSink:
         self.pending[event["run_id"]] = committed
         self.queue.put_nowait((event, committed))
 
-    # 单个消费者按提交顺序持久化事件，数据库为每轮事件生成可回放的递增序号。
+    # 只合并已经到达的事件，按入队顺序提交后再通知浏览器。
     async def _consume(self):
         while True:
-            event, committed = await self.queue.get()
+            batch = [await self.queue.get()]
+            while len(batch) < EVENT_BATCH_LIMIT and batch[-1][0] is not None and not self.queue.empty():
+                batch.append(self.queue.get_nowait())
+            closing = batch[-1][0] is None
+            if closing:
+                batch.pop()
+                self.queue.task_done()
+            if batch:
+                await self._persist_batch(batch)
+            if closing:
+                return
+
+    async def _persist_batch(self, batch):
+        entries = [(event, event.pop("_subtask", None)) for event, _ in batch]
+        try:
+            results = await self.store.append_events(entries)
+        except Exception as error:
+            results = [(None, error)] * len(batch)
+        for (event, committed), (saved, error) in zip(batch, results, strict=True):
+            run_id = event["run_id"]
             try:
-                if event is None:
-                    return
-                subtask = event.pop("_subtask", None)
-                saved = (
-                    await self.store.record_subtask(subtask, event)
-                    if subtask is not None
-                    else await self.store.append_event(event)
-                )
-                if saved is not None:
+                if error is not None:
+                    self.failures.append((run_id, error))
+                    logger.error("Event was NOT saved: run=%s", run_id, exc_info=error)
+                elif saved is not None:
                     self._dispatch(saved)
-            except Exception as exc:
-                self.failures.append((event["run_id"], exc))
-                logger.exception("Event was NOT saved: run=%s", event["run_id"])
             finally:
-                if committed is not None:
-                    run_id = event["run_id"]
-                    if self.pending[run_id] is committed:
-                        del self.pending[run_id]
-                    committed.set_result(None)
+                if self.pending[run_id] is committed:
+                    del self.pending[run_id]
+                committed.set_result(None)
                 self.queue.task_done()
 
     def submit_subtask(self, record, event):
@@ -166,7 +176,7 @@ class EventSink:
         self.submit(dict(event, _subtask=dict(record)))
 
     async def flush(self, run_id=None):
-        # 等待调用前提交的本轮事件落库；其他运行的后续事件不占用本轮清理时间。
+        # 等待调用前提交的本轮事件所在批次完成。
         await asyncio.sleep(0)
         if run_id is None:
             await self.queue.join()

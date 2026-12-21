@@ -80,7 +80,17 @@ uv run --offline --no-project --python .venv\Scripts\python.exe python -B api\se
 
 > 结合上传材料、订单数据和公开行业基准复盘这次促销。按活动条件计算前后订单总额与变化率，说明时间窗、口径和数据来源。核对行业基准是否可比，并单独说明现有证据能否支持促销造成增长。
 
-计算结果保留具体公式、实际输入、筛选条件、返回行数和命中行数。SELECT、CSV 和 TSV 以首行作为表头。Excel 使用明确表头和所选工作表范围内的已读值。核验意见引用本轮已取得的证据，正文可以追溯到实际 SQL、文件位置或网页。
+计算结果保留具体公式、实际输入、筛选条件、返回行数和命中行数。SELECT、CSV 和 TSV 以首行作为表头。Excel 使用明确表头和所选工作表范围内的已读值。运行完成后，在最终结果下展开「结论与证据」，可查看实际计算、核验意见及其引用的 SQL、表格位置和网页。
+
+### 复跑促销基准
+
+基准使用固定的 Excel 数据、模拟 MySQL 和搜索结果，以及脚本模型。每轮通过项目的认证接口走完五专家流程，并核对实际计算值、核验意见和证据链接关系。
+
+```powershell
+uv run --offline --no-project --python .venv\Scripts\python.exe python -X utf8 -B -m tools.benchmark_promotion --report-dir output/verification/promotion-next --runs 3
+```
+
+报告目录须为 `output/` 下的新子目录。`report.md` 汇总端到端和分阶段中位耗时，`report.json` 保留逐轮专家排队、模型和工具数据，`evidence.json` 保存末轮证据面板的数据。离线耗时适合对比本地流程变更，真实提供商延迟需用真实服务记录衡量。
 
 ## 离线验证
 

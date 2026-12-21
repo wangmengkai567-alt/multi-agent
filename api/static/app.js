@@ -17,7 +17,8 @@ const $ = selector => document.querySelector(selector);
 const activeStates = new Set(['queued', 'running']);
 const statusNames = {queued:'等待执行', running:'执行中', completed:'已完成', failed:'执行失败',
   rejected:'已拒绝', cancelled:'已取消', timed_out:'已超时', interrupted:'执行中断', partial:'部分完成', unknown:'状态待同步', coverage_unknown:'完成情况待确认'};
-const actors = {main:'任务协调助手', db:'数据库查询助手', search:'联网搜索助手', document:'材料分析助手', delivery:'文件交付'};
+const actors = {main:'任务协调助手', db:'数据库查询助手', search:'联网搜索助手', document:'材料分析助手',
+  analysis:'数据分析助手', review:'证据核验助手', delivery:'文件交付'};
 const workStatusNames = {pending:'待执行', in_progress:'执行中', completed:'已完成', unfinished:'未完成', unknown:'状态未确认'};
 const delegationStatusNames = {not_started:'未启动委派', not_required:'无需专家委派', queued:'委派已排队', running:'委派执行中',
   completed:'委派已完成', failed:'已委派，执行失败', cancelled:'已委派，已取消', interrupted:'已委派，执行中断', unknown:'委派状态未确认'};
@@ -418,10 +419,98 @@ function renderRequiredWork(session) {
     session.requiredWork.map(item => `<li><strong>${escapeHtml(item.goal)}</strong> · ${escapeHtml(workStatusNames[item.status] || '状态未确认')}
       <p>${escapeHtml(delegationStatusNames[item.delegation_status] || '委派状态未确认')}${item.reasons.length ? '；' + escapeHtml(item.reasons.join('；')) : ''}</p></li>`).join('') + '</ul></details>';
 }
+const evidenceKinds = {web:'网页', sql:'数据库', document:'上传材料', calculation:'计算结果', record:'记录'};
+const evidencePositions = {page:'页', sheet:'工作表', row:'行', line_start:'起始行', line_end:'结束行',
+  column_start:'起始列', column_end:'结束列'};
+const operations = {value:'汇总值', difference:'差值', ratio:'比率', relative_change:'相对变化'};
+const aggregates = {count:'计数', sum:'求和', mean:'均值'};
+let displayedEvidenceSession = null;
+let displayedEvidence;
+
+function renderEvidenceSource(evidence, index) {
+  const source = evidence.sources[index];
+  if (!source) return '';
+  const position = [...source.files, ...Object.entries(source.locator).map(([key, value]) =>
+    (evidencePositions[key] || key) + ' ' + value)].join(' · ');
+  const link = /^https?:\/\//i.test(source.url)
+    ? `<a href="${escapeHtml(source.url)}" target="_blank" rel="noopener noreferrer">打开网页</a>` : '';
+  let content = `<pre>${escapeHtml(source.excerpt)}${source.excerpt_truncated ? '…' : ''}</pre>`;
+  if (source.metric) {
+    const metric = source.metric;
+    const formula = {
+      value: 'A', difference: 'A − B', ratio: 'A ÷ B', relative_change: '(A − B) ÷ B'
+    }[metric.operation];
+    content = `<p>${escapeHtml(operations[metric.operation])} <code>${escapeHtml(formula)} = ${escapeHtml(metric.result)}</code></p>` +
+      metric.operands.map((operand, i) => {
+        const filters = Object.entries(operand.filters).map(([key, value]) => key + ' = ' + value);
+        return `<p><strong>${i === 0 ? 'A' : 'B'}</strong> ${escapeHtml(aggregates[operand.function])} ${escapeHtml(operand.column)}
+          <code>${escapeHtml(operand.aggregate)}</code> · ${escapeHtml(operand.selected_rows)} / ${escapeHtml(operand.available_rows)} 行
+          ${filters.length ? ' · ' + escapeHtml(filters.join('，')) : ''}</p>`;
+      }).join('') + source.inputs.map(id => renderEvidenceSource(evidence, id)).join('');
+  }
+  const scope = source.retrieval === 'search' ? ' · 搜索摘要' : source.retrieval === 'page' ? ' · 已读正文' : '';
+  return `<details class="evidence-source"><summary>${escapeHtml(evidenceKinds[source.kind] || '来源')}${scope}
+    · ${escapeHtml(source.title)}</summary>
+    ${position ? '<p class="evidence-position">' + escapeHtml(position) + '</p>' : ''}
+    ${link}${source.query ? '<pre>' + escapeHtml(source.query) + '</pre>' : ''}${content}</details>`;
+}
+
+function renderReportEvidence(session) {
+  const panel = $('#evidencePanel');
+  if (displayedEvidenceSession !== session) {
+    panel.open = false;
+    displayedEvidenceSession = session;
+    displayedEvidence = undefined;
+    $('#evidenceContent').textContent = '';
+  }
+  panel.hidden = !session || session.status !== 'completed' || session.answer == null;
+  if (panel.hidden || displayedEvidence === session.reportEvidence) return;
+  const evidence = displayedEvidence = session.reportEvidence;
+  const content = $('#evidenceContent');
+  if (evidence === 'loading') {
+    content.textContent = '正在读取证据…';
+    return;
+  }
+  if (evidence.error) {
+    content.textContent = evidence.error;
+    return;
+  }
+  if (!evidence.sources.length) {
+    content.textContent = '该报告没有已保存的证据来源。';
+    return;
+  }
+  const findings = evidence.findings.map(finding =>
+    `<details class="evidence-claim"><summary>${escapeHtml(finding.claim)} · ${escapeHtml(finding.verdict)}</summary>
+      <p>${escapeHtml(finding.reason)}</p>${finding.sources.map(id => renderEvidenceSource(evidence, id)).join('')}</details>`);
+  const checks = evidence.checks.map(check =>
+    `<details class="evidence-claim"><summary>${escapeHtml(check.label)}</summary>
+      <p>${escapeHtml(check.result)}</p>${check.sources.map(id => renderEvidenceSource(evidence, id)).join('')}</details>`);
+  content.innerHTML = findings.join('') + checks.join('') +
+    `<details><summary>来源索引 · ${evidence.sources.length}</summary>
+      ${evidence.sources.map((_, id) => renderEvidenceSource(evidence, id)).join('')}</details>`;
+}
+
+$('#evidencePanel').addEventListener('toggle', async event => {
+  const session = sessions[activeSessionId];
+  if (!session || event.target.hidden || !event.target.open ||
+      (session.reportEvidence && !session.reportEvidence.error)) return;
+  session.reportEvidence = 'loading';
+  renderReportEvidence(session);
+  try {
+    const evidence = await request('/api/runs/' + encodeURIComponent(session.runId) + '/evidence');
+    if (evidence.run_id !== session.runId) throw new Error('证据归属不匹配');
+    session.reportEvidence = evidence;
+  } catch (error) {
+    session.reportEvidence = {error:'证据读取失败：' + error.message};
+  }
+  if (authenticated && sessions[activeSessionId] === session) renderReportEvidence(session);
+});
+
 function renderLog(session) {
   const answer = $('#answer');
   $('#composeSection').hidden = Boolean(session);
   $('#taskResult').hidden = !session;
+  renderReportEvidence(session);
   updateWSStatus();
   if (!session) {
     $('#runSummary').textContent = ''; answer.hidden = true; answer.textContent = '';

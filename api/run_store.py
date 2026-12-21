@@ -380,84 +380,66 @@ class RunStore:
             return await self._list_subtasks(run_id)
 
     # 子任务状态与对应事件同事务提交，避免页面收到状态变化但数据库没有相应记录。
-    async def record_subtask(self, record, event):
-        """Persist the lifecycle row and its event in one transaction."""
-        async with self._lock:
-            try:
-                await self.connection.execute("BEGIN IMMEDIATE")
-                run = await self._get(record["run_id"])
-                if run is None or run["thread_id"] != record["thread_id"]:
-                    raise ValueError("Subtask does not belong to the run/session")
-                if (
-                    event["run_id"] != record["run_id"]
-                    or event["call_id"] != record["call_id"]
-                    or event["thread_id"] != record["thread_id"]
-                ):
-                    raise ValueError("Subtask event identity mismatch")
-                async with self.connection.execute(
-                    "SELECT * FROM subtasks WHERE call_id=?", (record["call_id"],)
-                ) as cursor:
-                    existing = await cursor.fetchone()
-                if existing and any(
-                    existing[key] != record[key]
-                    for key in ("run_id", "thread_id", "target", "request_call_id", "description_sha256", "deadline")
-                ):
-                    raise ValueError("Subtask identity cannot be changed")
-                if existing and existing["status"] not in ACTIVE:
-                    await self.connection.rollback()
-                    return None
-                if run["status"] not in ACTIVE:
-                    if not existing:
-                        await self.connection.rollback()
-                        return None
-                    record = dict(
-                        record,
-                        status="cancelled" if run["status"] == "cancelled" else "interrupted",
-                        result=None,
-                        error="Parent run has already ended",
-                        ended_at=_now(),
-                    )
-                    event = dict(
-                        event,
-                        status=record["status"],
-                        event=f"subagent_{record['status']}",
-                        message="主任务已结束，子任务不再发布结果",
-                    )
-                if existing is None:
-                    if record["status"] != "queued":
-                        raise ValueError("Subtask must be queued before execution")
-                    # The historical schema requires this inert column; it is not runtime state.
-                    record = dict(record, check_status="not_checked")
-                    columns = tuple(record)
-                    await self.connection.execute(
-                        "INSERT INTO subtasks ("
-                        + ",".join(columns)
-                        + ") VALUES ("
-                        + ",".join("?" for _ in columns)
-                        + ")",
-                        tuple(record[column] for column in columns),
-                    )
-                else:
-                    if record["status"] == "queued" or (
-                        existing["status"] == "queued" and record["status"] == "completed"
-                    ):
-                        raise ValueError("Invalid subtask state transition")
-                    await self.connection.execute(
-                        "UPDATE subtasks SET status=?,result=?,error=?,ended_at=? WHERE call_id=?",
-                        (
-                            record["status"],
-                            record["result"],
-                            record["error"],
-                            record["ended_at"],
-                            record["call_id"],
-                        ),
-                    )
-                saved = await self._append_event(event)
-                await self.connection.commit()
-                return saved
-            except BaseException:
-                await self.connection.rollback()
-                raise
+    async def _record_subtask(self, record, event):
+        """Update the lifecycle row and add its event in the caller's transaction."""
+        run = await self._get(record["run_id"])
+        if run is None or run["thread_id"] != record["thread_id"]:
+            raise ValueError("Subtask does not belong to the run/session")
+        if (
+            event["run_id"] != record["run_id"]
+            or event["call_id"] != record["call_id"]
+            or event["thread_id"] != record["thread_id"]
+        ):
+            raise ValueError("Subtask event identity mismatch")
+        async with self.connection.execute("SELECT * FROM subtasks WHERE call_id=?", (record["call_id"],)) as cursor:
+            existing = await cursor.fetchone()
+        if existing and any(
+            existing[key] != record[key]
+            for key in ("run_id", "thread_id", "target", "request_call_id", "description_sha256", "deadline")
+        ):
+            raise ValueError("Subtask identity cannot be changed")
+        if existing and existing["status"] not in ACTIVE:
+            return None
+        if run["status"] not in ACTIVE:
+            if not existing:
+                return None
+            record = dict(
+                record,
+                status="cancelled" if run["status"] == "cancelled" else "interrupted",
+                result=None,
+                error="Parent run has already ended",
+                ended_at=_now(),
+            )
+            event = dict(
+                event,
+                status=record["status"],
+                event=f"subagent_{record['status']}",
+                message="主任务已结束，子任务不再发布结果",
+            )
+        if existing is None:
+            if record["status"] != "queued":
+                raise ValueError("Subtask must be queued before execution")
+            # The historical schema requires this inert column; it is not runtime state.
+            record = dict(record, check_status="not_checked")
+            columns = tuple(record)
+            await self.connection.execute(
+                "INSERT INTO subtasks (" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")",
+                tuple(record[column] for column in columns),
+            )
+        else:
+            if record["status"] == "queued" or (existing["status"] == "queued" and record["status"] == "completed"):
+                raise ValueError("Invalid subtask state transition")
+            await self.connection.execute(
+                "UPDATE subtasks SET status=?,result=?,error=?,ended_at=? WHERE call_id=?",
+                (
+                    record["status"],
+                    record["result"],
+                    record["error"],
+                    record["ended_at"],
+                    record["call_id"],
+                ),
+            )
+        return await self._append_event(event)
 
     # 在调用方持锁的事务内分配每轮递增序号，用于浏览器按游标回放和去重。
     async def _append_event(self, event):
@@ -489,16 +471,38 @@ class RunStore:
         )
         return saved
 
-    async def append_event(self, event):
+    async def append_events(self, entries):
+        """Commit a FIFO batch and return each saved event or its rejection."""
+        results = []
         async with self._lock:
             try:
                 await self.connection.execute("BEGIN IMMEDIATE")
-                saved = await self._append_event(event)
+                for event, subtask in entries:
+                    # Isolate a rejected entry without committing the surrounding batch.
+                    await self.connection.execute("SAVEPOINT pending_event")
+                    try:
+                        saved = (
+                            await self._append_event(event)
+                            if subtask is None
+                            else await self._record_subtask(subtask, event)
+                        )
+                    except Exception as error:
+                        await self.connection.execute("ROLLBACK TO pending_event")
+                        results.append((None, error))
+                    else:
+                        results.append((saved, None))
+                    await self.connection.execute("RELEASE pending_event")
                 await self.connection.commit()
-                return saved
             except BaseException:
                 await self.connection.rollback()
                 raise
+        return results
+
+    async def append_event(self, event):
+        ((saved, error),) = await self.append_events([(event, None)])
+        if error is not None:
+            raise error
+        return saved
 
     async def _list_events(self, run_id):
         if await self._get(run_id) is None:

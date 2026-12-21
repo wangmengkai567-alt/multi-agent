@@ -188,7 +188,7 @@ async def test_tool_request_deadline_cancels_handler_and_records_no_success(cont
 
 def test_registry_retains_only_registered_tools_and_explicit_network_permissions():
     registry = load_default_registry()
-    assert set(registry.specs) == {"db", "document", "search"}
+    assert set(registry.specs) == {"db", "document", "search", "analysis", "review"}
     assert not registry.get("db").execution.network_access and not registry.get("document").execution.network_access
     with pytest.raises(ValueError):
         SubagentRegistry([replace(registry.get("search"), execution=ExecutionConfig())])

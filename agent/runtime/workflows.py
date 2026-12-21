@@ -116,6 +116,7 @@ def required_sources(context):
 
 
 async def finalize_answer(context, answer):
+    from agent.runtime.checkpoints import write_json
     from agent.runtime.completion import validate_delivery
     from agent.runtime.contracts import assert_contract
     from agent.runtime.required_work import (
@@ -132,6 +133,7 @@ async def finalize_answer(context, answer):
         answer = apply_final_verification(context, answer)
 
     from agent.results import current_unfinished_reasons, delegation_payload
+    from agent.runtime.report_evidence import REPORT_EVIDENCE_PATH, report_evidence
 
     review = review_required_work(context, delivery_pending=True)
     rows = list(context.task_results.values())
@@ -238,6 +240,11 @@ async def finalize_answer(context, answer):
             committed = confirm_required_work_delivery(context, answer)
             if committed["unfinished"] != review["unfinished"]:
                 raise RuntimeError("保存后事项核对与正文的未完成说明不一致，不能发布成功交付")
+            if observed:
+                write_json(
+                    confined_path(REPORT_EVIDENCE_PATH, context.work_dir),
+                    report_evidence(context, committed["items"], digest),
+                )
             from agent.runtime.evidence_protocol import fingerprint
 
             context.coverage = "partial" if notices else "complete"

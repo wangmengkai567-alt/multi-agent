@@ -28,6 +28,7 @@ from agent.runtime.context import RunContext, RunStopped, reset_run_context, set
 from agent.runtime.events import EventSink  # noqa: E402
 from agent.runtime.hooks import HookCall, finish_run, pipeline  # noqa: E402
 from agent.runtime.policies import load_runtime_policy  # noqa: E402
+from agent.runtime.report_evidence import REPORT_EVIDENCE_PATH  # noqa: E402
 from agent.runtime.skills import SKILL_IDS, skill_catalog, validate_skill_ids  # noqa: E402
 from agent.runtime.workflows import finalize_answer  # noqa: E402
 from api.monitor import manager  # noqa: E402
@@ -565,9 +566,27 @@ async def run_workspace(run_id):
 # 临时正文不对外提供；answer.md 只有在持久化状态为完成后才能下载。
 def _published_run_file(record, base, file):
     """The durable terminal winner owns final-answer publication."""
-    if file == base / ".answer.tmp":
+    if file in (base / ".answer.tmp", base / REPORT_EVIDENCE_PATH):
         return False
     return file != base / "answer.md" or record["status"] == "completed"
+
+
+@app.get("/api/runs/{run_id}/evidence")
+async def get_report_evidence(run_id: str):
+    record, base = await run_workspace(run_id)
+    artifact = (record.get("completion") or {}).get("artifact")
+    if record["status"] != "completed" or not artifact or artifact["status"] != "completed":
+        raise HTTPException(status_code=404, detail="Delivered report not found")
+    try:
+        path = resource_path(REPORT_EVIDENCE_PATH, base)
+    except PathDenied as exc:
+        raise HTTPException(status_code=403, detail="Report evidence path rejected") from exc
+    if not path.is_file():
+        return dict(run_id=run_id, checks=[], findings=[], sources=[])
+    evidence = json.loads(path.read_text(encoding="utf-8"))
+    if evidence["run_id"] != run_id or evidence["answer_digest"] != artifact["content_digest"]:
+        raise HTTPException(status_code=409, detail="Report evidence does not match the delivered answer")
+    return evidence
 
 
 @app.get("/api/runs/{run_id}/files/download")
