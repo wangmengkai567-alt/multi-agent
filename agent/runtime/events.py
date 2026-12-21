@@ -106,7 +106,7 @@ class EventSink:
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue()
         self.pending = {}
-        self.failures = []
+        self.failures = {}
         self.accepting = True
         self.submission_lock = Lock()
         self.worker = self.loop.create_task(self._consume(), name="event-persistence")
@@ -156,14 +156,15 @@ class EventSink:
             run_id = event["run_id"]
             try:
                 if error is not None:
-                    self.failures.append((run_id, error))
+                    count, cause = self.failures.get(run_id, (0, error))
+                    self.failures[run_id] = (count + 1, cause)
                     logger.error("Event was NOT saved: run=%s", run_id, exc_info=error)
                 elif saved is not None:
                     self._dispatch(saved)
             finally:
                 if self.pending[run_id] is committed:
                     del self.pending[run_id]
-                committed.set_result(None)
+                committed.set_result(self.failures.get(run_id))
                 self.queue.task_done()
 
     def submit_subtask(self, record, event):
@@ -175,19 +176,32 @@ class EventSink:
             event = dict(event, data=dict(event["data"], required_work=required_work_summary(context)))
         self.submit(dict(event, _subtask=dict(record)))
 
-    async def flush(self, run_id=None):
-        # 等待调用前提交的本轮事件所在批次完成。
+    async def _failure_after_flush(self, run_id):
+        # 水位保存失败快照，终态清理后已在等待的调用仍能读取同一结果。
+        known = self.failures.get(run_id)
         await asyncio.sleep(0)
         if run_id is None:
             await self.queue.join()
-        elif committed := self.pending.get(run_id):
-            await asyncio.shield(committed)
-        failures = [item for item in self.failures if run_id is None or item[0] == run_id]
-        self.failures = [item for item in self.failures if run_id is not None and item[0] != run_id]
-        if failures:
-            raise EventPersistenceError(
-                f"{len(failures)} event(s) were not saved for run {run_id or 'all'}"
-            ) from failures[0][1]
+            if self.failures:
+                first_cause = next(iter(self.failures.values()))[1]
+                return sum(count for count, _ in self.failures.values()), first_cause
+            return None
+        committed = self.pending.get(run_id)
+        failure = await asyncio.shield(committed) if committed else self.failures.get(run_id)
+        return failure or known
+
+    @staticmethod
+    def _recording_error(run_id, failure):
+        if failure is None:
+            return None
+        count, cause = failure
+        error = EventPersistenceError(f"{count} event(s) were not saved for run {run_id or 'all'}")
+        error.__cause__ = cause
+        return error
+
+    async def flush(self, run_id=None):
+        if error := self._recording_error(run_id, await self._failure_after_flush(run_id)):
+            raise error
 
     async def create(self, thread_id, query, run_id):
         event = make_event(thread_id, run_id, "run_queued", "任务已接收", actor="main", status="queued", call_id=run_id)
@@ -205,11 +219,8 @@ class EventSink:
         return bool(saved)
 
     async def finish(self, context, status, *, answer=None, error=None):
-        recording_error = None
-        try:
-            await self.flush(context.run_id)
-        except EventPersistenceError as exc:
-            recording_error = exc
+        failure = await self._failure_after_flush(context.run_id)
+        recording_error = self._recording_error(context.run_id, failure)
         # 等待事件落库期间也可能发生取消，发布完成结果前必须再次核对停止状态。
         if status == "completed":
             status = getattr(context, "stop_status", None) or status
@@ -257,6 +268,8 @@ class EventSink:
             coverage=getattr(context, "coverage", "unknown"),
         )
         if saved:
+            if failure is not None and self.failures.get(context.run_id) is failure:
+                del self.failures[context.run_id]
             self._dispatch(saved)
         if recording_error:
             raise recording_error
