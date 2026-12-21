@@ -203,6 +203,18 @@ def incomplete_required_pdfs(context, item):
     ]
 
 
+def unread_required_pdfs(context):
+    required = [f"uploads/{name}" for name in context.required_uploads if PurePosixPath(name).suffix.lower() == ".pdf"]
+    if not required:
+        return []
+    completed = {
+        state["reference"]
+        for state in document_progress(context, {"task_ids": context.task_results})
+        if state["complete"]
+    }
+    return [reference for reference in required if reference not in completed]
+
+
 def next_pdf_batch(context, row):
     item = context.required_work.get(row["work_item_id"])
     if (

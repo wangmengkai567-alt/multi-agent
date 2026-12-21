@@ -553,6 +553,18 @@ def apply_work_updates(context, updates, *, transition=None, final_verification=
                 budget_reason="",
             )
         _check_dependencies(items)
+        document_ids = {
+            key
+            for key, item in items.items()
+            if any(condition["evidence_kind"] == "document" for condition in item["completion_conditions"])
+        }
+        # 全文必读是整轮要求，最后一个文档事项关闭前核对尚未读取的文件。
+        closing_document_id = None
+        if all(items[key]["status"] == "completed" for key in document_ids):
+            closing_document_id = next(
+                (update.item_id for update in reversed(updates) if update.item_id in document_ids), None
+            )
+
         # Process dependencies first, including items registered in the same call.
         checked = set()
 
@@ -574,6 +586,13 @@ def apply_work_updates(context, updates, *, transition=None, final_verification=
             errors = ["前置事项尚未完成：" + dep for dep in item["dependencies"] if items[dep]["status"] != "completed"]
             if item["status"] == "completed":
                 errors.extend(_completion_errors(context, item))
+            if key == closing_document_id and not errors:
+                from agent.runtime.document_work import unread_required_pdfs
+
+                errors.extend(
+                    "本轮必需 PDF 尚未完整读取或仍有识别缺口：" + reference
+                    for reference in unread_required_pdfs(context)
+                )
             if errors:
                 item["status"], item["validation_errors"] = "unfinished", errors
 
