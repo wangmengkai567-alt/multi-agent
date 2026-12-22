@@ -73,7 +73,10 @@ def prepare_managed_work(context, updates):
     return True
 
 
-def _ready_work(context):
+def _ready_work(context, running_experts):
+    available = PARALLEL_WIDTH - len(running_experts)
+    if available <= 0 or any(expert not in PARALLEL_EXPERTS for expert in running_experts):
+        return []
     items = context.required_work
     ready = [
         item
@@ -82,9 +85,9 @@ def _ready_work(context):
         and item["status"] == "pending"
         and all(items[key]["status"] == "completed" for key in item["dependencies"])
     ]
-    if not ready or ready[0]["expert"] not in PARALLEL_EXPERTS:
+    if not running_experts and ready and ready[0]["expert"] not in PARALLEL_EXPERTS:
         return ready[:1]
-    return [item for item in ready if item["expert"] in PARALLEL_EXPERTS][:PARALLEL_WIDTH]
+    return [item for item in ready if item["expert"] in PARALLEL_EXPERTS][:available]
 
 
 def _finish_work(context, item_id):
@@ -127,11 +130,22 @@ class ManagedWorkMiddleware(AgentMiddleware):
         context = get_run_context()
         if not context.managed_work or context.report_started:
             return
-        while ready := _ready_work(context):
-            apply_work_updates(context, [WorkUpdate(item_id=item["item_id"], status="in_progress") for item in ready])
-            async with asyncio.TaskGroup() as group:
-                for item in ready:
-                    group.create_task(self._execute(context, item))
+        running = {}
+        async with asyncio.TaskGroup() as group:
+            while True:
+                ready = _ready_work(context, running.values())
+                if ready:
+                    apply_work_updates(
+                        context, [WorkUpdate(item_id=item["item_id"], status="in_progress") for item in ready]
+                    )
+                    for item in ready:
+                        task = group.create_task(self._execute(context, item))
+                        running[task] = item["expert"]
+                if not running:
+                    break
+                finished, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                for task in finished:
+                    del running[task]
         blocked = [
             item["item_id"] for item in context.required_work.values() if item["expert"] and item["status"] == "pending"
         ]
