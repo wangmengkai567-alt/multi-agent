@@ -2,7 +2,6 @@
 
 import json
 from copy import deepcopy
-from urllib.parse import urlsplit
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelResponse
@@ -10,16 +9,15 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from agent.reflection import source_urls, tool_evidence
+from agent.reflection import tool_evidence
 from agent.runtime.context import get_run_context
 from agent.runtime.evidence_protocol import adapter_for_tool
 from agent.runtime.experts import append_system
 from agent.runtime.finalization import final_answer_mode, prepare_final_request
 from agent.runtime.hooks import active_call
-from agent.runtime.output import cited_urls
 from agent.runtime.policies import PolicyError, calls_available, request_timeout, search_call_available
 from agent.runtime.required_work import VerificationHandoff, active_work_item, required_work_snapshot
-from agent.runtime.retrieval import SearchHistory
+from agent.runtime.retrieval import SearchHistory, page_domains
 from agent.runtime.stage_budget import (
     admit_stage,
     close_limited_work,
@@ -197,7 +195,7 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             materials = {material.reference for material in context.task_contract.materials}
             if materials and materials <= read | exhausted:
                 can_use_tools = False
-        page_sources = source_urls(evidence) or list(cited_urls(context.task_instruction))
+        domains = page_domains() if call and call.actor == "search" else []
         tools = []
         for tool in request.tools:
             if not can_use_tools:
@@ -227,7 +225,7 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 continue
             if name in NETWORK_ACTIONS and not search_call_available(name, owner):
                 continue
-            if name == "read_web_page" and not page_sources:
+            if name == "read_web_page" and not domains:
                 continue
             if name in ("read_document", "read_bound_material") and context.task_contract is not None:
                 references = [
@@ -380,7 +378,6 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 f"当前分工剩余搜索 {remaining['internet_search']} 个关键词、网页读取 {remaining['read_web_page']} 次。"
                 "仅对已读取的正文使用 find_in_page，每次消耗一次普通工具调用，不消耗联网额度。"
             )
-            domains = sorted({urlsplit(url).hostname for url in page_sources if urlsplit(url).hostname})
             instruction += (
                 "当前可读取的来源域名："
                 + ("、".join(domains) or "无")

@@ -14,6 +14,29 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_CHARS = 200_000
 
 
+class ResourceTooLarge(ValueError):
+    """Stop the page operation when a response exceeds its byte allowance."""
+
+
+def public_target(url):
+    target = urlsplit(url)
+    host = target.hostname or ""
+    if (
+        target.scheme not in ("https", "http")
+        or target.username is not None
+        or target.password is not None
+        or target.port not in (None, 80, 443)
+        or "\\" in target.netloc
+    ):
+        raise ValueError("只允许读取公开 HTTP(S) 网页")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if "." in host and not host.rstrip(".").endswith((".local", ".localhost", ".internal")):
+            return target
+    raise ValueError("只允许读取公开域名")
+
+
 def public_address(host, port):
     # 使用本次校验过的地址建立连接，TLS 仍校验原域名。
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -24,14 +47,14 @@ def public_address(host, port):
     return addresses[0][4][0]
 
 
-def download(url, timeout, progress):
-    target = urlsplit(url)
+def download(target, timeout, progress, *, resource, limit):
     host = target.hostname.encode("idna").decode("ascii")
     https = target.scheme == "https"
     port = target.port or (443 if https else 80)
     ip = public_address(host, port)
     authority = f"{host}:{port}" if target.port else host
-    headers = {"Host": authority, "Accept": "text/html, text/plain, text/markdown", "Accept-Encoding": "identity"}
+    accept = "text/html, application/xhtml+xml, text/plain, text/markdown" if resource == "document" else "*/*"
+    headers = {"Host": authority, "Accept": accept, "Accept-Encoding": "identity"}
     path = urlunsplit(("", "", target.path or "/", target.query, ""))
     pool = (
         urllib3.HTTPSConnectionPool(ip, port, server_hostname=host, assert_hostname=host, ca_certs=certifi.where())
@@ -39,24 +62,29 @@ def download(url, timeout, progress):
         else urllib3.HTTPConnectionPool(ip, port)
     )
     with pool:
-        progress("transport")
+        progress("transport", resource=resource)
         with pool.urlopen(
             "GET", path, headers=headers, timeout=timeout, retries=False, redirect=False, preload_content=False
         ) as response:
+            if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                return response.status, response.headers, b""
             if not 200 <= response.status < 300:
-                reason = "，未跟随重定向" if 300 <= response.status < 400 else ""
-                error = RuntimeError(f"网页读取失败 HTTP {response.status}{reason}")
+                error = RuntimeError(f"网页读取失败 HTTP {response.status}")
                 error.status_code, error.headers = response.status, response.headers
                 raise error
-            metadata = Message()
-            metadata["content-type"] = response.headers.get("Content-Type", "")
-            mime = metadata.get_content_type()
-            if mime not in {"text/html", "application/xhtml+xml", "text/plain", "text/markdown"}:
-                raise ValueError(f"网页读取不支持 {mime}")
-            raw = response.read(MAX_BYTES + 1)
-            if len(raw) > MAX_BYTES:
-                raise ValueError("网页超过 4 MiB 读取上限")
-            return raw, mime, metadata.get_content_charset()
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise ResourceTooLarge(f"网页资源超过剩余读取上限 {limit} 字节")
+            return response.status, response.headers, raw
+
+
+def page_type(headers):
+    metadata = Message()
+    metadata["content-type"] = headers.get("content-type", "")
+    mime = metadata.get_content_type()
+    if mime not in {"text/html", "application/xhtml+xml", "text/plain", "text/markdown"}:
+        raise ValueError(f"网页读取不支持 {mime}")
+    return mime, metadata.get_content_charset() or "utf-8"
 
 
 def html_markdown(raw, encoding, url):
@@ -106,17 +134,25 @@ def html_markdown(raw, encoding, url):
             output.append("\n")
 
     main = root.xpath("//main|//*[@role='main']")
-    render(main[0] if len(main) == 1 else root)
+    content = main[0] if len(main) == 1 else root
+    # 动态列表未加载时，导航和页脚可能是唯一非空内容。
+    visible = " ".join(content.xpath(".//text()[not(ancestor::a or ancestor::header or ancestor::footer)]")).strip()
+    if re.fullmatch(r"(?:loading|please wait|加载中|正在加载|请稍候|please enable javascript)[\s.。…]*", visible, re.I):
+        return title.strip(), ""
+    render(content)
     return title.strip(), re.sub(r"\n(?:[ \t]*\n)+", "\n\n", "".join(output)).strip()
 
 
 def fetch_page(url, timeout, progress):
     try:
-        raw, mime, encoding = download(url, timeout, progress)
+        status, headers, raw = download(urlsplit(url), timeout, progress, resource="document", limit=MAX_BYTES)
+        if status >= 300:
+            raise ValueError(f"HTTP {status}，静态读取不跟随重定向")
+        mime, encoding = page_type(headers)
     except urllib3.exceptions.TimeoutError as exc:
         raise TimeoutError("网页请求超时") from exc
     if mime in {"text/html", "application/xhtml+xml"}:
-        title, text = html_markdown(raw, encoding or "utf-8", url)
+        title, text = html_markdown(raw, encoding, url)
     else:
-        title, text = "", raw.decode(encoding or "utf-8")
-    return dict(url=url, title=title, content=text[:MAX_CHARS], truncated=len(text) > MAX_CHARS)
+        title, text = "", raw.decode(encoding)
+    return dict(url=url, title=title, content=text[:MAX_CHARS], truncated=len(text) > MAX_CHARS, mode="http")

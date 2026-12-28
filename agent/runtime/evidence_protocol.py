@@ -200,6 +200,8 @@ def _web(retrieval):
         exclusions.extend(
             f"搜索未完成：{failure['query']} ({failure['error']})" for failure in artifact.get("failed_queries", [])
         )
+        if retrieval == "page" and artifact.get("read_status") == "needs_render":
+            return [], ""
         if retrieval == "page" and artifact.get("read_status") != "read":
             return [], "Page read did not produce usable content"
         for index, row in enumerate(results):
@@ -216,7 +218,12 @@ def _web(retrieval):
                     str(row.get("title") or ""),
                     body,
                     url=url,
-                    provenance={"tool": call.actor, "retrieval": retrieval, "result_index": index},
+                    provenance={
+                        "tool": call.actor,
+                        "retrieval": retrieval,
+                        "result_index": index,
+                        **({"mode": row["mode"]} if retrieval == "page" else {}),
+                    },
                     retrieval=retrieval,
                 )
             )

@@ -1,7 +1,6 @@
 # 联网工具：模型只接收有界摘要，工具原始响应保留为证据，并受联网权限与调用预算约束。
 """Bounded search output for models; original provider evidence stays in the artifact."""
 
-import ipaddress
 import json
 import os
 import re
@@ -9,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from itertools import zip_longest
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from langchain_core.tools import tool
@@ -19,7 +17,7 @@ from agent.runtime.errors import DependencyUnavailable
 from agent.runtime.evidence import relevant_excerpt
 from agent.runtime.evidence_protocol import evidence_tool, web_result_error, web_results
 from agent.runtime.policies import PolicyError, policy_for_run, request_timeout
-from agent.runtime.retrieval import SearchHistory, source_key
+from agent.runtime.retrieval import SearchHistory, page_domains, source_key
 from api.monitor import monitor
 
 
@@ -204,36 +202,19 @@ def internet_search(
     return compact_search_response(payload, limits), payload
 
 
-# 网页读取只允许当前子任务观察到的公开域名，或任务中用户给出的 URL 所属域名。
 def validate_page_request(url, query):
     """Only this delegation's observed public origins (or user-provided URLs)."""
-    from agent.reflection import source_urls, tool_evidence
-    from agent.runtime.context import get_run_context
-    from agent.runtime.output import cited_urls
+    from agent.reflection import tool_evidence
+    from tools.web_page import public_target
 
     if not isinstance(url, str) or not isinstance(query, str) or not query.strip() or len(query) > 2000:
         raise PolicyError("网页读取必须提供 URL 和简短的当前问题")
     url = SearchHistory(tool_evidence.get() or []).resolve_url(url)
-    parsed = urlsplit(url)
-    host = parsed.hostname or ""
-    if (
-        parsed.scheme not in ("https", "http")
-        or parsed.username
-        or parsed.password
-        or parsed.port not in (None, 80, 443)
-    ):
-        raise PolicyError("只允许读取公开 HTTP(S) 网页")
     try:
-        ipaddress.ip_address(host)
-        is_ip = True
-    except ValueError:
-        is_ip = False
-    if is_ip or "." not in host or host.endswith((".local", ".localhost", ".internal")):
-        raise PolicyError("只允许读取公开域名")
-    context = get_run_context()
-    allowed = source_urls(tool_evidence.get() or [])
-    allowed += list(cited_urls(context.task_instruction)) if context else []
-    if host not in {urlsplit(value).hostname for value in allowed}:
+        target = public_target(url)
+    except ValueError as exc:
+        raise PolicyError(str(exc)) from exc
+    if target.hostname not in page_domains():
         raise PolicyError("只能读取当前子任务实际搜索取得的域名或用户提供的 URL；不能借用其他子任务来源")
     return url
 
@@ -246,19 +227,43 @@ def read_web_page(
         Field(description="A search source_id or full URL on an observed or user-specified domain."),
     ],
     query: Annotated[str, Field(description="The specific missing facts to read from this page.")],
+    mode: Literal["http", "browser"] = "http",
 ):
-    """Fetch a public page by URL or search source_id. Returns a relevant excerpt and a source_id for find_in_page."""
+    """Read a public page. Choose browser for JavaScript content, http for static text. No automatic mode switch."""
     require_network_permission()
     url = validate_page_request(url, query)
     limits = policy_for_run().search
-    monitor.report_tool("网页正文读取工具", {"url": url, "query": query})
-    page = provider_operation("page", "", limits, url=url)
+    monitor.report_tool("浏览器渲染网页" if mode == "browser" else "网页正文读取工具", {"url": url, "mode": mode})
+    if mode == "browser":
+        page = provider_operation(
+            "browser",
+            "",
+            limits,
+            url=url,
+            domains=page_domains(),
+            request_limit=limits.browser_requests_per_page,
+            byte_limit=limits.browser_bytes_per_page,
+            scroll_limit=limits.browser_scrolls,
+        )
+    else:
+        page = provider_operation("page", "", limits, url=url)
+        if not page["content"].strip():
+            notice = dict(
+                url=url,
+                mode=mode,
+                read_status="needs_render",
+                results=[],
+                reason="静态页面没有取得正文，未生成证据。若依赖 JavaScript，可显式选择 browser 模式读取。",
+            )
+            return json.dumps(notice, ensure_ascii=False), notice
     error = web_result_error(page, "page")
     if error:
         raise ValueError(error)
     payload = dict(query=query, results=[page], read_status="read")
     compact = json.loads(compact_search_response(payload, limits.model_copy(update={"result_chars": 5000}), query))
-    compact.update(read_status="read", page_chars=len(page["content"]), page_truncated=page["truncated"])
+    compact.update(mode=mode, read_status="read", page_chars=len(page["content"]), page_truncated=page["truncated"])
+    if mode == "browser":
+        compact["render"] = page["render"]
     return json.dumps(compact, ensure_ascii=False), payload
 
 
@@ -309,11 +314,13 @@ def provider_operation(kind, key, limits, **parameters):
     context = get_run_context()
     attempts = 0
 
-    # 每次操作仅授权一次实际发送，防止服务 SDK 的隐式重试绕开预算和事件记录。
+    # 浏览器逐资源授权。普通 HTTP 和搜索 SDK 每次调用仍只允许一次发送。
+    send_limit = limits.browser_requests_per_page if kind == "browser" else 1
+
     def authorize_transport(event):
         nonlocal attempts
         context.check_active()
-        if event.get("kind") != "transport" or attempts:
+        if event.get("kind") != "transport" or attempts >= send_limit:
             raise PolicyError("Unexpected provider send; implicit retries are forbidden")
         attempts += 1
         call = active_call.get()
@@ -323,7 +330,8 @@ def provider_operation(kind, key, limits, **parameters):
                     context.thread_id,
                     context.run_id,
                     "tool_transport",
-                    "搜索服务请求已获准发送",
+                    "浏览器资源请求已获准发送" if kind == "browser" else "搜索服务请求已获准发送",
+                    data=dict(operation=kind, request_number=attempts, resource=event.get("resource")),
                     actor=call.actor if call else "search",
                     status="started",
                     call_id=call.call_id if call else None,
@@ -333,8 +341,9 @@ def provider_operation(kind, key, limits, **parameters):
 
     if kind == "search":
         operation, group = "tavily", account_group("tavily", "https://api.tavily.com", key)
-    elif kind == "page":
-        operation = group = "web_page"
+    elif kind in ("page", "browser"):
+        operation = "browser_page" if kind == "browser" else "web_page"
+        group = "web_page"
     else:
         raise ValueError("Unknown research provider operation")
     with context.scheduler.provider(context, "search", group):

@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 def evidence_available(item):
@@ -21,6 +22,16 @@ def source_key(url):
     from hashlib import sha256
 
     return sha256(url.encode()).hexdigest()[:12]
+
+
+def page_domains():
+    from agent.reflection import source_urls, tool_evidence
+    from agent.runtime.context import get_run_context
+    from agent.runtime.output import cited_urls
+
+    urls = source_urls(tool_evidence.get() or [])
+    urls.extend(cited_urls(get_run_context().task_instruction))
+    return sorted({host for url in urls if (host := urlsplit(url).hostname)})
 
 
 def usable_page(row):

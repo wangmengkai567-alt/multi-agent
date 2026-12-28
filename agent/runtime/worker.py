@@ -42,6 +42,10 @@ def dispatch(operation, payload):
         from tools.db_tools import execute_worker
 
         return execute_worker(payload)
+    if operation == "browser_page":
+        from tools.browser_page import render_page
+
+        return render_page(**payload["parameters"], timeout=payload["timeout"], progress=progress)
     if operation == "web_page":
         from tools.web_page import fetch_page
 

@@ -70,6 +70,7 @@ packaging==26.0
 pandas==3.0.1
 pillow==12.1.1
 pip==26.2.1
+playwright==1.66.1
 pluggy==1.6.0
 propcache==0.4.1
 pyasn1==0.6.2

@@ -62,6 +62,9 @@ search:
   result_chars: 1000
   content_chars: 6000
   page_reads_per_task: 4
+  browser_requests_per_page: 32
+  browser_bytes_per_page: 12582912
+  browser_scrolls: 2
 files:
   skill_directory: skills
   max_upload_bytes: 10485760

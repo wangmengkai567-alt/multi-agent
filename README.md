@@ -17,6 +17,8 @@ Windows、uv。项目使用 uv 管理 Python 3.11；交付支持正文和 Markdo
 ```powershell
 uv venv --python 3.11
 uv pip install -r requirements-dev-win-py311.lock
+$env:PLAYWRIGHT_SKIP_BROWSER_GC = "1"
+uv run --no-sync python -m playwright install --only-shell chromium
 Copy-Item .env.example .env
 ```
 
@@ -68,7 +70,11 @@ uv run --offline --no-project --python .venv\Scripts\python.exe python -B api\se
 
 联网搜索助手用 Tavily 并行查询，每批最多 4 个关键词，按排名交替合并并按 URL 去重，默认返回 6 条。每个分工默认最多搜索 4 个不同关键词、读取 4 次网页，整轮搜索与读页各限 12 次。每批内重复的关键词只计一次，重新请求和重试重新计数。
 
-网页由本机直接请求，仅允许当前分工发现或用户提供的公开域名，不跟随重定向，不执行 JavaScript。支持 HTML、纯文本和 Markdown，响应超过 4 MiB 会拒绝读取。每页最多保留 20 万字符，模型先看相关片段，可用 `find_in_page` 在该分工已取得的正文中继续定位。页内查找只消耗普通工具额度，引用沿用原网页。
+网页读取工具 `read_web_page` 默认用 `mode="http"` 读取 HTML、纯文本和 Markdown，不执行脚本或跟随重定向。公开网页依赖 JavaScript 时，搜索助手可显式选择 `mode="browser"`。两种模式每次各计一次读页，失败不会自动切换。静态页面无正文或仅含加载提示时，工具返回 `needs_render`，不登记正文证据。已有环境需重新执行上方安装依赖和 Chromium 的命令。
+
+浏览器模式为每次读取启动独立的无头 Chromium，不使用个人登录状态。浏览器离线渲染，由工作进程请求当前分工发现或用户提供的公开域名。只放行页面、脚本、样式和只读数据请求，每次重定向重新校验，最多跟随 3 次。第三方资源受限时页面可能不完整。默认每页最多请求 32 次、累计读取 12 MiB、向下滚动 2 次，可在 `config/runtime.yml` 的 `search` 下调整。只返回本次渲染范围，资源失败和拦截数量见 `render`。
+
+单个响应最多读取 4 MiB。每页最多保留 20 万字符，模型先看相关片段，可用 `find_in_page` 在该分工已取得的正文中继续定位。页内查找只消耗普通工具额度，引用沿用原网页。
 
 跨来源分析由主助手登记执行计划，运行时最多同时执行两个互不依赖的取证事项。取证槽位空闲时，运行时会启动前置证据已通过校验的取证事项，即使其他独立取证还在进行。分析和核验事项按依赖顺序单独执行。一项缺少依据时，运行时记录影响范围，报告说明已完成部分与缺口。简单查询可直接委派单个专家。技能为可选说明，权限由运行时控制。
 
