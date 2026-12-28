@@ -42,6 +42,10 @@ def dispatch(operation, payload):
         from tools.db_tools import execute_worker
 
         return execute_worker(payload)
+    if operation == "web_page":
+        from tools.web_page import fetch_page
+
+        return fetch_page(payload["parameters"]["url"], payload["timeout"], progress)
     if operation == "tavily":
         from tools.tavily_tool import execute_worker
 

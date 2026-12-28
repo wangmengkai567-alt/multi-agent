@@ -94,10 +94,10 @@ class SchedulerLimits(StrictConfig):
 
 # 按子任务和整轮限制搜索、网页读取次数，以及请求时限和返回字符量。
 class SearchLimits(StrictConfig):
-    calls_per_task: int = Field(default=2, ge=1, le=20)
+    calls_per_task: int = Field(default=4, ge=1, le=20)
     max_tasks_per_run: int = Field(default=8, ge=1, le=32)
     calls_per_run: int = Field(default=12, ge=1, le=100)
-    page_reads_per_task: int = Field(default=3, ge=1, le=10)
+    page_reads_per_task: int = Field(default=4, ge=1, le=10)
     timeout_seconds: int = Field(default=20, ge=1, le=120)
     result_chars: int = Field(default=1000, ge=100, le=8000)
     content_chars: int = Field(default=6000, ge=1000, le=40000)
@@ -611,21 +611,8 @@ def validate_tool_call(call):
     name = call.actor.rsplit(":", 1)[-1]
     args = call.args
     context = get_run_context()
-    if name in ("internet_search", "read_web_page"):
-        if context is None or context.network_policy == "forbidden":
-            raise PolicyError("本轮禁止联网")
-        from tools.tavily_tool import internet_search, read_web_page
-
-        schema = internet_search if name == "internet_search" else read_web_page
-        parsed = schema.tool_call_schema.model_validate(args)
-        if not parsed.query.strip():
-            raise PolicyError("Search query must not be empty")
-        if name == "internet_search" and not 1 <= parsed.max_results <= 20:
-            raise PolicyError("max_results must be between 1 and 20")
-        if name == "read_web_page":
-            from tools.tavily_tool import validate_page_request
-
-            validate_page_request(parsed.url, parsed.query)
+    if name in ("internet_search", "read_web_page") and (context is None or context.network_policy == "forbidden"):
+        raise PolicyError("本轮禁止联网")
     if name in ("execute", "write_file", "edit_file", "generate_markdown"):
         raise PolicyError("Model-side file writes and script execution are disabled")
     if name == "task" and set(args) - {"description", "subagent_type"}:
@@ -658,14 +645,14 @@ def validate_tool_call(call):
                 raise PolicyError("Search pattern must stay within its directory")
 
 
-def search_call_available(name, owner):
+def search_call_available(name, owner, units=1):
     """Use the same search quotas for model disclosure and tool admission."""
     context = get_run_context()
     limits = policy_for_run().search
     with context.budget_lock:
         per_task = limits.calls_per_task if name == "internet_search" else limits.page_reads_per_task
         total = sum(value for (_, tool), value in context.search_counts.items() if tool == name)
-        return context.search_counts.get((owner, name), 0) < per_task and total < limits.calls_per_run
+        return context.search_counts.get((owner, name), 0) + units <= per_task and total + units <= limits.calls_per_run
 
 
 def before_run_policy(call):
@@ -706,8 +693,9 @@ def before_tool_policy(call):
                 call.workflow_data["admitted_deadline"] = admitted_at + seconds
             if name in ("internet_search", "read_web_page"):
                 task_key = (owner, name)
-                if not search_call_available(name, owner):
-                    raise PolicyError("Search/page read budget exhausted; use the actual results already obtained")
+                units = len(call.args["query"]) if name == "internet_search" else 1
+                if not search_call_available(name, owner, units):
+                    raise PolicyError("联网额度不足，每个不同关键词计一次搜索。缩小批次或使用已取得的来源")
             from agent.runtime.hooks import active_call
 
             parent = active_call.get()
@@ -722,7 +710,7 @@ def before_tool_policy(call):
                 )
             reserve_calls(*kinds)
             if name in ("internet_search", "read_web_page"):
-                context.search_counts[task_key] = context.search_counts.get(task_key, 0) + 1
+                context.search_counts[task_key] = context.search_counts.get(task_key, 0) + units
             context.turn_counts[turn] = context.turn_counts.get(turn, 0) + 1
     except (PolicyError, PermissionError, ValidationError) as exc:
         raise HookRejected(str(exc)) from exc

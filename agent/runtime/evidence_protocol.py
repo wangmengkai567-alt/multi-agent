@@ -197,8 +197,11 @@ def _web(retrieval):
         results = web_results(artifact)
         rows = []
         exclusions = [f"result[{row['result_index']}]: {row['error']}" for row in artifact.get("invalid_results", [])]
-        if retrieval == "page" and artifact.get("read_status") == "unavailable":
-            return [], "Provider did not return readable page content"
+        exclusions.extend(
+            f"搜索未完成：{failure['query']} ({failure['error']})" for failure in artifact.get("failed_queries", [])
+        )
+        if retrieval == "page" and artifact.get("read_status") != "read":
+            return [], "Page read did not produce usable content"
         for index, row in enumerate(results):
             error = web_result_error(row, retrieval)
             if error:

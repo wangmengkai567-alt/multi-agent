@@ -19,6 +19,7 @@ from agent.runtime.hooks import active_call
 from agent.runtime.output import cited_urls
 from agent.runtime.policies import PolicyError, calls_available, request_timeout, search_call_available
 from agent.runtime.required_work import VerificationHandoff, active_work_item, required_work_snapshot
+from agent.runtime.retrieval import SearchHistory
 from agent.runtime.stage_budget import (
     admit_stage,
     close_limited_work,
@@ -76,6 +77,8 @@ def tool_available(context, name, *, network=False, target_specs=None, disclosur
     if name == "task" and context.required_work and active_work_item(context) is None:
         return False
     if call and call.task_id and call.actor.partition(":")[0] == "search":
+        if name == "find_in_page":
+            return bool(SearchHistory(tool_evidence.get() or []).pages(call.task_id))
         with context.budget_lock:
             if not any(search_call_available(tool, call.task_id) for tool in NETWORK_ACTIONS):
                 return False
@@ -291,7 +294,7 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                     else schema
                 )
             tools.append(tool)
-        if call and call.task_id and call.actor == "search":
+        if not tools and call and call.task_id and call.actor == "search":
             row = context.task_results[call.task_id]
             item = context.required_work.get(row["work_item_id"])
             checks = (
@@ -307,7 +310,9 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                 and record["sources"]
                 and record["name"] in ("internet_search", "read_web_page")
             ]
-            searches = sum(record["name"] == "internet_search" for record in sources)
+            searches = sum(
+                len(record["artifact"]["responses"]) for record in sources if record["name"] == "internet_search"
+            )
             page_reads = sum(record["name"] == "read_web_page" for record in sources)
             # An operation can support multiple conditions; the handoff target must fit the tool quotas.
             limits = context.policy.search
@@ -315,13 +320,7 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
             page_target = min(
                 sum(check["page_required"] for check in checks), limits.page_reads_per_task, limits.calls_per_run
             )
-            if (
-                not context.managed_work
-                and checks
-                and (not tools or len(checks) > 1)
-                and searches >= search_target
-                and page_reads >= page_target
-            ):
+            if not context.managed_work and checks and searches >= search_target and page_reads >= page_target:
                 context.check_active()
                 return ModelResponse(
                     result=[AIMessage(content="本分工已取得实际联网依据。按已保存的检索与页面记录逐项核对结论。")]
@@ -378,13 +377,14 @@ class CapabilityDisclosureMiddleware(AgentMiddleware):
                     )
                 }
             instruction += (
-                f"当前分工剩余搜索 {remaining['internet_search']} 次、网页读取 {remaining['read_web_page']} 次。"
+                f"当前分工剩余搜索 {remaining['internet_search']} 个关键词、网页读取 {remaining['read_web_page']} 次。"
+                "仅对已读取的正文使用 find_in_page，每次消耗一次普通工具调用，不消耗联网额度。"
             )
             domains = sorted({urlsplit(url).hostname for url in page_sources if urlsplit(url).hostname})
             instruction += (
                 "当前可读取的来源域名："
                 + ("、".join(domains) or "无")
-                + "。其他域名必须先通过本分工搜索发现；搜索额度耗尽时，使用已取得的来源答复并说明缺口。"
+                + "。其他域名必须先通过本分工搜索发现；用完联网额度后仍可在已有正文内定位，按实说明未查到的内容。"
             )
         prepared = request.override(
             tools=tools,

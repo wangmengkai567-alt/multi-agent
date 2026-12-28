@@ -165,46 +165,32 @@ def task_evidence(evidence, task_id):
     return sources, unfinished, limitations
 
 
-def task_evidence_payload(evidence, task_id):
-    """Validate owned records and expose only excerpts actually returned by successful tools."""
-    sources, unfinished, limitations = task_evidence(evidence, task_id)
-    return dict(
-        sources=sources,
-        observations=[
-            dict(
-                content=record["content"],
-                sources=[{key: source[key] for key in SOURCE_FIELDS} for source in record["sources"]],
-                evidence_note=record["evidence_note"],
-            )
-            for record in evidence
-            if record["status"] == "completed" and record["executed"] and record["sources"]
-        ],
-        unfinished=unfinished,
-        limitations=limitations,
-    )
-
-
 def indexed_evidence_payload(evidence, task_id):
     """Use one source index space in expert final requests and coordinator handoffs."""
-    accepted = task_evidence_payload(evidence, task_id)
-    # Metadata appears once in sources; each observation references its exact positions.
-    # Keep the visible tool text intact, including excerpts shorter than provider artifacts.
-    observations, position = [], 0
-    for observation in accepted["observations"]:
-        end = position + len(observation["sources"])
-        observations.append(
-            dict(
-                content=observation["content"],
-                source_indexes=list(range(position, end)),
-                evidence_note=observation["evidence_note"],
-            )
-        )
-        position = end
+    sources, unfinished, limitations = task_evidence(evidence, task_id)
+    page_indexes, observations, position = {}, [], 0
+    for record in evidence:
+        if record["status"] != "completed" or not record["executed"]:
+            continue
+        if record["name"] == "find_in_page":
+            # 页内定位沿用已读正文的来源序号，不重复登记为独立证据。
+            indexes = [page_indexes[record["artifact"]["page_call_id"]]]
+            note = "已读正文内定位"
+        elif record["sources"]:
+            if record["name"] == "read_web_page":
+                page_indexes[record["call_id"]] = position
+            end = position + len(record["sources"])
+            indexes = list(range(position, end))
+            position = end
+            note = record["evidence_note"]
+        else:
+            continue
+        observations.append(dict(content=record["content"], source_indexes=indexes, evidence_note=note))
     return dict(
-        sources=[{key: source[key] for key in SOURCE_FIELDS} for source in accepted["sources"]],
+        sources=[{key: source[key] for key in SOURCE_FIELDS} for source in sources],
         observations=observations,
-        unfinished=accepted["unfinished"],
-        limitations=accepted["limitations"],
+        unfinished=unfinished,
+        limitations=limitations,
     )
 
 

@@ -54,14 +54,14 @@ sql:
   max_query_chars: 12000
 search:
   # Direct search and page-reading hard caps, counted by the runtime.
-  calls_per_task: 2
+  calls_per_task: 4
   max_tasks_per_run: 8
-  # Whole-run cap includes every provider attempt.
+  # Independent run caps for search terms and page reads, including retries.
   calls_per_run: 12
   timeout_seconds: 20
   result_chars: 1000
   content_chars: 6000
-  page_reads_per_task: 3
+  page_reads_per_task: 4
 files:
   skill_directory: skills
   max_upload_bytes: 10485760

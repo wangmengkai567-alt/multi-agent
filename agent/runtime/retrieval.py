@@ -49,3 +49,12 @@ class SearchHistory:
         key = value.removeprefix("[source:").removesuffix("]")
         source = self.sources.get(key)
         return source["url"] if source else value
+
+    def pages(self, task_id):
+        from agent.runtime.evidence_protocol import source_rows
+
+        return {
+            source_key(row["url"]): (record, row)
+            for record, row, _ in source_rows(self.evidence)
+            if record["task_id"] == task_id and row["retrieval"] == "page"
+        }

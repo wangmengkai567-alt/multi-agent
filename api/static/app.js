@@ -605,7 +605,7 @@ function renderCallGroups(session, openDetails = new Set()) {
       const last = events.at(-1);
       const failed = ['failed','rejected','cancelled','interrupted','timed_out'].includes(last.status);
       const name = events.find(e=>e.data?.tool_name)?.data.tool_name || events.find(e=>e.actor?.includes(':'))?.actor.split(':').at(-1);
-      const toolNames = {internet_search:'网络搜索',read_web_page:'网页正文读取',read_file:'读取文件',task:'委派任务'};
+      const toolNames = {internet_search:'网络搜索',read_web_page:'网页正文读取',find_in_page:'页内查找',read_file:'读取文件',task:'委派任务'};
       const caption = name ? `${toolNames[name] || name} #${++toolNumber} · ${last.event==='after_tool' && last.status==='completed'?'已完成':describeEvent(last)}` : describeEvent(last);
       const end = new Date(last.timestamp);
       const measured = [...events].reverse().find(e => Number.isFinite(e.data?.elapsed_ms) &&
